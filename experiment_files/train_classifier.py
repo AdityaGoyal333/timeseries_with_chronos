@@ -18,6 +18,8 @@ Outputs
 """
 
 import os
+import json
+import time
 import pickle as pl
 
 import matplotlib.pyplot as plt
@@ -54,6 +56,32 @@ from constants import (
     US_PER_SECOND,
 )
 from unlabelled.gap_labels import apply_gap_labels, get_gap_sampler
+
+
+# #region agent log
+def _dbg(hypothesis_id, location, message, data, run_id="post-fix"):
+    rec = {
+        "sessionId": "a9ef32",
+        "runId": run_id,
+        "hypothesisId": hypothesis_id,
+        "location": location,
+        "message": message,
+        "data": data,
+        "timestamp": int(time.time() * 1000),
+    }
+    line = json.dumps(rec, default=str) + "\n"
+    for path in (
+        "/home/agoyal33/timeseries_with_chronos/.cursor/debug-a9ef32.log",
+        str(RESULTS_DIR / "debug-a9ef32.ndjson"),
+    ):
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a") as f:
+                f.write(line)
+        except Exception:
+            pass
+    tprint(f"[dbg {hypothesis_id}] {message} {data}")
+# #endregion
 
 
 class EmbeddingDataset(Dataset):
@@ -212,6 +240,8 @@ class GapEpochLoader:
         batch_size,
         positive_ratio,
         gap_sampler,
+        log_dir=None,
+        fold=None,
     ):
         self.emb = np.asarray(embedding_matrix, dtype=np.float32)
         self.realized = np.asarray(realized_labels, dtype=np.float64)
@@ -224,14 +254,18 @@ class GapEpochLoader:
         self.num_batches = math.ceil(self.n / batch_size) if self.n else 0
         self.T = min(int(round(positive_ratio * batch_size)), batch_size)
         self.rng = gap_sampler
+        self.log_dir = log_dir
+        self.fold = fold
+        self._epoch = 0
+        self.log_diagnostics = True
 
     def __len__(self):
         return self.num_batches
 
-    def _impute(self):
+    def _impute(self, gap_out=None):
         return apply_gap_labels(
             self.realized, self.unknown_mask, self.window_end,
-            self.death_time, self.threshold_us, self.rng,
+            self.death_time, self.threshold_us, self.rng, gap_out=gap_out,
         )
 
     def first_pass_positive_rate(self):
@@ -261,16 +295,62 @@ class GapEpochLoader:
                 batch.append((i, 0))
                 in_batch.add(i)
 
+    def _log_batch_ones(self, batch_i, idx, y):
+        """How many batch 1s came from labeled vs unlabeled (gap) rows."""
+        idx = np.asarray(idx, dtype=int)
+        y = np.asarray(y)
+        ones = idx[y == 1]
+        n_lab_1 = int((~self.unknown_mask[ones]).sum()) if ones.size else 0
+        n_unlab_1 = int(self.unknown_mask[ones].sum()) if ones.size else 0
+        tprint(
+            f"  batch {batch_i}: size={len(idx)} ones={int((y == 1).sum())} "
+            f"(lab_1={n_lab_1} unlab_1={n_unlab_1}) T={self.T}"
+        )
+        return n_lab_1, n_unlab_1
+
+    def _log_epoch_gaps(self, gap_chunks):
+        """Percentiles + histogram of all gaps drawn this epoch (hours)."""
+        if not gap_chunks:
+            tprint(f"  epoch {self._epoch} gaps: none")
+            return
+        hours = np.concatenate(gap_chunks) / US_PER_SECOND / 3600.0
+        qs = np.percentile(hours, [0, 25, 50, 75, 100])
+        tprint(
+            f"  epoch {self._epoch} gaps (hours): n={hours.size} "
+            f"min={qs[0]:.2f} p25={qs[1]:.2f} med={qs[2]:.2f} "
+            f"p75={qs[3]:.2f} max={qs[4]:.2f} mean={hours.mean():.2f}"
+        )
+        if not self.log_dir:
+            return
+        fold = self.fold if self.fold is not None else 0
+        path = os.path.join(self.log_dir, f'gap_dist_fold{fold}_epoch{self._epoch}.png')
+        plt.figure(figsize=(8, 4))
+        plt.hist(hours, bins=40, range=(0, 7 * 24))
+        plt.xlabel('Gap (hours)')
+        plt.ylabel('Count')
+        plt.title(f'Gap distribution fold {fold} epoch {self._epoch}')
+        plt.tight_layout()
+        plt.savefig(path, dpi=120)
+        plt.close()
+        tprint(f"  epoch {self._epoch} gap hist: {path}")
+
     def __iter__(self):
         if self.n == 0 or self.num_batches == 0:
             return
-        y0 = self._impute()
+        if self.log_diagnostics:
+            self._epoch += 1
+        gap_chunks = []
+        y0 = self._impute(gap_out=gap_chunks if self.log_diagnostics else None)
         positives = np.where(y0 == 1)[0]
         np.random.shuffle(positives)
         chunks = list(np.array_split(positives, self.num_batches))
         np.random.shuffle(chunks)
         realized_ones = np.where((~self.unknown_mask) & (self.realized == 1))[0]
 
+        batch_i = 0
+        lab_1_sum = 0
+        unlab_1_sum = 0
+        n_logged = 0
         for chunk in chunks:
             batch = [(int(i), 1) for i in np.asarray(chunk)]
             if len(batch) > self.T:
@@ -278,7 +358,7 @@ class GapEpochLoader:
                 batch = batch[:self.T]
 
             for attempt in range(_MAX_FILL_REGAPS + 1):
-                fill_y = self._impute()
+                fill_y = self._impute(gap_out=gap_chunks if self.log_diagnostics else None)
                 in_batch = {i for i, _ in batch}
                 n_pos = sum(y for _, y in batch)
                 if n_pos < self.T:
@@ -296,7 +376,33 @@ class GapEpochLoader:
                 continue
             np.random.shuffle(batch)
             idx, y = zip(*batch)
+            batch_i += 1
+            if self.log_diagnostics:
+                n_lab_1, n_unlab_1 = self._log_batch_ones(batch_i, idx, y)
+                lab_1_sum += n_lab_1
+                unlab_1_sum += n_unlab_1
+                n_logged += 1
             yield torch.FloatTensor(self.emb[list(idx)]), torch.FloatTensor(y)
+
+        if self.log_diagnostics:
+            if n_logged:
+                tprint(
+                    f"  epoch {self._epoch} ones/batch mean: "
+                    f"lab_1={lab_1_sum / n_logged:.1f} unlab_1={unlab_1_sum / n_logged:.1f} "
+                    f"(target T={self.T})"
+                )
+                # #region agent log
+                _dbg("H3", "train_classifier.py:GapEpochLoader", "lab vs unlab ones per batch", {
+                    "fold": self.fold,
+                    "epoch": self._epoch,
+                    "mean_lab_1": lab_1_sum / n_logged,
+                    "mean_unlab_1": unlab_1_sum / n_logged,
+                    "T": int(self.T),
+                    "n_unknown": int(self.unknown_mask.sum()),
+                    "n_realized_ones": int(realized_ones.size),
+                })
+                # #endregion
+            self._log_epoch_gaps(gap_chunks)
 
 
 
@@ -827,8 +933,20 @@ def _save_fold_probabilities(y_true_folds, y_score_folds, fold_pr_curves, fold_r
 
 
 def _stack_emb(embeddings):
-    """N×D float32 matrix; concat heads are already flattened vectors."""
-    return np.stack([np.asarray(e, dtype=np.float32).flatten() for e in embeddings])
+    """N×D float32 matrix; each row L2-normalized so labeled/unlabeled share scale."""
+    mat = np.stack([np.asarray(e, dtype=np.float32).flatten() for e in embeddings])
+    row_l2 = np.linalg.norm(mat, axis=1)
+    # #region agent log
+    _dbg("H6", "train_classifier.py:_stack_emb", "embedding L2 before unit-norm", {
+        "n": int(len(row_l2)),
+        "l2_mean": float(row_l2.mean()) if len(row_l2) else None,
+        "l2_std": float(row_l2.std()) if len(row_l2) else None,
+        "l2_min": float(row_l2.min()) if len(row_l2) else None,
+        "l2_max": float(row_l2.max()) if len(row_l2) else None,
+        "std": float(mat.std()) if mat.size else None,
+    })
+    # #endregion
+    return mat / np.clip(row_l2[:, None], 1e-8, None)
 
 
 def _pack_unlabeled(unlabeled, dim):
@@ -977,8 +1095,19 @@ def k_fold_cv(
             train_loader = GapEpochLoader(
                 train_mat, realized, unknown, we, dt,
                 threshold_us, batch_size, batch_positive_ratio, gap_sampler,
+                log_dir=output_dir, fold=fold + 1,
             )
             train_pos_rate = train_loader.first_pass_positive_rate()
+            # #region agent log
+            _dbg("H4", "train_classifier.py:first_pass", "gap-train MLP bias and T", {
+                "fold": fold + 1,
+                "train_pos_rate": float(train_pos_rate),
+                "T": int(train_loader.T),
+                "batch_size": int(batch_size),
+                "n_train": int(train_loader.n),
+                "n_unknown": int(train_loader.unknown_mask.sum()),
+            })
+            # #endregion
 
         val_loader = DataLoader(
             EmbeddingDataset(val_mat, val_y), batch_size=batch_size
@@ -992,16 +1121,63 @@ def k_fold_cv(
 
         # Val loss is sampled every 5 epochs to keep the inner loop cheap.
         for epoch in range(1, epochs + 1):
-            train_losses.append(_run_epoch( model, train_loader, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses))
-            train_accs.append(_evaluate(model, train_loader, device)['accuracy'])
-            
+            if isinstance(train_loader, GapEpochLoader):
+                train_loader.log_diagnostics = True
+            train_loss = _run_epoch( model, train_loader, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses)
+            train_losses.append(train_loss)
+            if isinstance(train_loader, GapEpochLoader):
+                train_loader.log_diagnostics = False
+            train_eval = _evaluate(model, train_loader, device)
+            train_accs.append(train_eval['accuracy'])
+            # #region agent log
+            _dbg("H1", "train_classifier.py:epoch_train", "train loss vs second-pass train acc", {
+                "fold": fold + 1,
+                "epoch": epoch,
+                "train_loss": float(train_loss),
+                "train_acc_second_pass": float(train_eval["accuracy"]),
+                "train_eval_prevalence": float(train_eval["prevalence"]),
+                "train_eval_pred_rate": float((train_eval["probs"] >= 0.5).mean()) if len(train_eval["probs"]) else None,
+                "train_eval_prob_mean": float(train_eval["probs"].mean()) if len(train_eval["probs"]) else None,
+                "gap_loader": isinstance(train_loader, GapEpochLoader),
+            })
+            # #endregion
+
             if epoch % 5 == 0:
-                val_losses.append(_run_epoch(model, val_loader, device, None, use_focal_loss, alpha, gamma))
-                val_accs.append(_evaluate(model, val_loader, device)['accuracy'])
+                val_loss = _run_epoch(model, val_loader, device, None, use_focal_loss, alpha, gamma)
+                val_eval = _evaluate(model, val_loader, device)
+                val_losses.append(val_loss)
+                val_accs.append(val_eval['accuracy'])
                 val_epochs.append(epoch)
+                # #region agent log
+                _dbg("H2", "train_classifier.py:epoch_val", "val loss/acc and prediction collapse", {
+                    "fold": fold + 1,
+                    "epoch": epoch,
+                    "val_loss": float(val_loss),
+                    "val_acc": float(val_eval["accuracy"]),
+                    "val_prevalence": float(val_eval["prevalence"]),
+                    "val_pred_rate": float((val_eval["probs"] >= 0.5).mean()) if len(val_eval["probs"]) else None,
+                    "val_prob_min": float(val_eval["probs"].min()) if len(val_eval["probs"]) else None,
+                    "val_prob_max": float(val_eval["probs"].max()) if len(val_eval["probs"]) else None,
+                    "val_prob_mean": float(val_eval["probs"].mean()) if len(val_eval["probs"]) else None,
+                    "val_recall": float(val_eval["recall"]),
+                })
+                # #endregion
 
         # One full val pass after training (final epoch weights). Same labels/probs as metrics.
         val_result = _evaluate(model, val_loader, device)
+        # #region agent log
+        _dbg("H5", "train_classifier.py:final_val", "final val vs prevalence", {
+            "fold": fold + 1,
+            "acc": float(val_result["accuracy"]),
+            "auc": float(val_result["auc"]) if val_result["auc"] == val_result["auc"] else None,
+            "prevalence": float(val_result["prevalence"]),
+            "pred_rate": float((val_result["probs"] >= 0.5).mean()),
+            "prob_mean": float(val_result["probs"].mean()),
+            "include_labeled": include_labeled,
+            "has_unlab": has_unlab,
+            "epochs": epochs,
+        })
+        # #endregion
         fold_y_true.append(val_result['labels'])
         fold_y_probs.append(val_result['probs'])
         metrics = {name: val_result[name] for name in ('accuracy', 'precision', 'recall', 'f1', 'auc', 'average_precision', 'prevalence')}

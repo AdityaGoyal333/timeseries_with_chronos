@@ -98,7 +98,9 @@ def label_from_gap(window_end, death_time, gap, threshold_us):
     return int(window_end > (death_time + gap) - threshold_us)
 
 
-def apply_gap_labels(realized_labels, unknown_mask, window_end, death_time, threshold_us, rng):
+def apply_gap_labels(
+    realized_labels, unknown_mask, window_end, death_time, threshold_us, rng, gap_out=None,
+):
     """Fill unknown rows with a new gap label; copy known 0/1 through.
 
     Row i of every array is the same window.
@@ -110,6 +112,7 @@ def apply_gap_labels(realized_labels, unknown_mask, window_end, death_time, thre
         death_time: per-window recorded last time (before gap).
         threshold_us: mortality horizon, same for every window.
         rng: sampler passed into sample_gap.
+        gap_out: if a list, append this draw (microseconds) for epoch diagnostics.
 
     Returns:
         Per-window 0/1 labels. Unknown rows replaced; known rows unchanged.
@@ -120,6 +123,8 @@ def apply_gap_labels(realized_labels, unknown_mask, window_end, death_time, thre
     if idx.size == 0:
         return labels
     gap = sample_gap(rng, size=idx.size)
+    if gap_out is not None:
+        gap_out.append(np.asarray(gap, dtype=np.float64).reshape(-1))
     # One gap per unknown window; same rule as label_from_gap.
     labels[idx] = (window_end[idx] > death_time[idx] + gap - threshold_us).astype(np.float64)
     return labels
