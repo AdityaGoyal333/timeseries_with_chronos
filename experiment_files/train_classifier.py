@@ -11,10 +11,16 @@ results_{N}d_{focal|ce}[suffix].pkl.
 Called from main.classify via train_and_save_results. Artifact suffix
 comes from classify (seasonal='', FG=_fine_grained, concat=_concat, mix).
 
+classify --multi-threshold calls train_and_save_results_multi_threshold
+instead: ONE model per fold for every threshold, input = embedding plus a
+one-hot threshold code, val scored per threshold. Labelled only.
+
 Outputs
 -------
   results/training_curves_{N}d_{focal|ce}[suffix]/
   results/results_{N}d_{focal|ce}[suffix].pkl
+  results/training_curves_{focal|ce}[suffix]_multi/{N}d/   (--multi-threshold)
+  results/results_{N}d_{focal|ce}[suffix]_multi.pkl        (--multi-threshold)
 """
 
 import os
@@ -110,7 +116,7 @@ def _output_bias_from_prevalence(positive_ratio, eps=1e-6):
 class Classifier(nn.Module):
     """MLP head: embedding dim → 512 → 256 → 1 logit."""
 
-    def __init__(self, dim, hidden=512, positive_ratio=None):
+    def __init__(self, dim, hidden=1024, positive_ratio=None):
         """Build the MLP; optional last-layer bias from train-fold prevalence."""
         super().__init__()
         self.net = nn.Sequential(
@@ -866,35 +872,49 @@ def _save_cumulative_roc_added(labels, probs, output_dir, k):
     
 
 def _save_cumulative_pr_added(labels, probs, output_dir, k):
+    """Pooled-fold PR curve, with precision at 70%, 75%, and 80% recall.
+
+    The returned threshold is the score cutoff nearest 80% recall. The
+    cumulative confusion matrix uses that cutoff and ignores 70% and 75%.
     """
-    PR from all fold (recall, precision) points concatenated and sorted by recall.
-    """
-  
+    # Recall targets marked on the plot. 80% is also the confusion-matrix cutoff.
+    recall_targets = (0.70, 0.75, 0.80)
+    marker_colors = ("C0", "C1", "C3")
+
     labels_cumulative = np.array([])
     probs_cumulative = np.array([])
-    
+
     for fold_label in labels:
-        labels_cumulative = np.append(labels_cumulative,fold_label)
-        
-    for prob in probs:    
-        probs_cumulative = np.append(probs_cumulative,prob)
-    
+        labels_cumulative = np.append(labels_cumulative, fold_label)
+
+    for prob in probs:
+        probs_cumulative = np.append(probs_cumulative, prob)
+
     result = _compute_pr_curve(labels_cumulative, probs_cumulative)
     precision = result['precision']
     recall = result['recall']
     prevalence = result['prevalence']
     average_precision = result['average_precision']
     thresholds = result['thresholds']
-    
+
     plt.figure(figsize=(6, 6))
     plt.plot(recall, precision, alpha=0.4, label=f"PR Curve (AUPRC = {average_precision :.3f})")
-    
-    i_80 = np.argmin(np.abs(recall - 0.8))
-    precision_at_80_recall = float(precision[i_80])
-    prob_threshold_80 = thresholds[i_80]
-    
-    plt.axvline(0.8, color='C3', linestyle=':', linewidth=1.5, alpha=0.85)
-    plt.plot( recall[i_80], precision_at_80_recall, 'o', color='C3', markersize=8, label=f'Precision @ ~80% recall = {precision_at_80_recall:.3f}')
+
+    # Nearest curve point to each target. Recall will be close to the target, not exact.
+    precision_at_recall = {}
+    prob_threshold_80 = None
+    for target, color in zip(recall_targets, marker_colors):
+        i = int(np.argmin(np.abs(recall - target)))
+        prec = float(precision[i])
+        precision_at_recall[f"{target:.2f}"] = prec
+        plt.axvline(target, color=color, linestyle=':', linewidth=1.5, alpha=0.85)
+        plt.plot(
+            recall[i], prec, 'o', color=color, markersize=8,
+            label=f'Precision @ ~{target:.0%} recall = {prec:.3f}',
+        )
+        if target == 0.80:
+            prob_threshold_80 = thresholds[i]
+
     plt.xlabel("Recall", fontsize=12)
     plt.ylabel("Precision", fontsize=12)
     plt.title(f"Precision/Recall Curve ({k}-fold CV)", fontsize=13)
@@ -907,11 +927,12 @@ def _save_cumulative_pr_added(labels, probs, output_dir, k):
 
     path = os.path.join(output_dir, "PR curve cumulative probability.png")
     plt.savefig(path, dpi=300, bbox_inches="tight")
-    
+
     return {
         "result": result,
         "threshold": prob_threshold_80,
-        "path" : path
+        "precision_at_recall": precision_at_recall,
+        "path": path,
     }
     
     
@@ -1266,7 +1287,7 @@ def train_and_save_results(
     gamma=2.0,
     loss_name='Focal Loss',
     k=5,
-    epochs=10,
+    epochs=50,
     batch_size=400,
     lr=0.0006,
     batch_positive_ratio=None,
@@ -1347,3 +1368,272 @@ def train_and_save_results(
     tprint(f'Saved curves: {output_dir}/')
 
     return avg, std, fold_metrics
+
+
+# =============================================================================
+# One model for all thresholds (classify --multi-threshold, labelled only)
+# =============================================================================
+
+# Added to artifact names so multi-threshold runs never overwrite per-threshold ones.
+MULTI_THRESHOLD_SUFFIX = '_multi'
+
+
+def _expand_by_threshold(emb, Y, idx, codes):
+    """Repeat windows idx once per threshold: input = [embedding | one-hot code].
+
+    Rows come in threshold blocks (all idx windows with code 0, then code 1, ...),
+    in the same window order inside every block. Returns the inputs, each row's
+    label at its threshold, and each row's threshold index.
+    """
+    X = np.concatenate([np.hstack([emb[idx], np.tile(code, (len(idx), 1))]) for code in codes])
+    y = np.concatenate([Y[idx, j] for j in range(len(codes))])
+    thr = np.repeat(np.arange(len(codes)), len(idx))
+    return X, y, thr
+
+
+def k_fold_cv_multi_threshold(
+    embeddings,
+    labels_by_threshold,
+    baby_ids,
+    k=5,
+    epochs=50,
+    batch_size=400,
+    lr=0.0006,
+    device='cpu',
+    use_focal_loss=True,
+    alpha=None,
+    gamma=2.0,
+    output_dir=None,
+    batch_positive_ratio=None,
+):
+    """Grouped k-fold with ONE model per fold shared by every threshold.
+
+    embeddings and baby_ids hold one entry per window; labels_by_threshold maps
+    threshold_days to labels aligned with them. Folds split the windows by baby
+    and only then repeat each window per threshold, so a window's copies never
+    straddle train and val. Val is scored per threshold with the k_fold_cv
+    metrics. Returns {threshold_days: results dict}.
+    """
+    thresholds = sorted(labels_by_threshold)
+    # L2-normalize before appending the code, so the code stays exactly 0/1.
+    emb = _stack_emb(embeddings)
+    Y = np.stack([np.asarray(labels_by_threshold[t], dtype=int) for t in thresholds], axis=1)
+    baby_ids = np.asarray(baby_ids)
+    codes = np.eye(len(thresholds), dtype=np.float32)
+    if np.any(np.diff(Y, axis=1) < 0):
+        raise ValueError('Labels must be nested: positive at one threshold implies positive at every longer one.')
+
+    if use_focal_loss and alpha is None:
+        alpha = _focal_alpha(Y)
+    loss_name = f'Focal (alpha={alpha:.3f}, gamma={gamma})' if use_focal_loss else 'BCE'
+    tprint(f"\n{'=' * 80}")
+    tprint(f'Multi-threshold k-fold CV | {loss_name} | StratifiedGroupKFold (by baby_id)')
+    tprint(
+        f'Windows: {len(Y)} × {len(thresholds)} thresholds = {Y.size} rows | '
+        f'Babies: {len(set(baby_ids.tolist()))} | Folds: {k}'
+    )
+    for j, t in enumerate(thresholds):
+        tprint(f'  {t}d code {codes[j].astype(int).tolist()}: pos rate {Y[:, j].mean():.3f} ({Y[:, j].sum()} positives)')
+    tprint(f'Input dim: {emb.shape[1]} embedding + {len(thresholds)} threshold code')
+    tprint('=' * 80)
+
+    t_dirs = {t: os.path.join(output_dir, f'{t}d') for t in thresholds} if output_dir else {}
+    for t_dir in t_dirs.values():
+        os.makedirs(t_dir, exist_ok=True)
+    per_t = {t: {'fold_metrics': [], 'fold_curve_data': [], 'y_true': [], 'y_probs': []} for t in thresholds}
+
+    # Stratify on how many thresholds a window is positive at, so each fold keeps every prevalence.
+    splitter = StratifiedGroupKFold(n_splits=k, shuffle=True, random_state=42)
+    for fold, (train_idx, val_idx) in enumerate(splitter.split(emb, Y.sum(axis=1), groups=baby_ids)):
+        tprint(f'Fold {fold + 1}/{k}...')
+        X_tr, y_tr, _ = _expand_by_threshold(emb, Y, train_idx, codes)
+        X_va, y_va, thr_va = _expand_by_threshold(emb, Y, val_idx, codes)
+
+        train_loader = DataLoader(
+            EmbeddingDataset(X_tr, y_tr),
+            batch_sampler=UniformClassBatchSampler(
+                labels=y_tr, batch_size=batch_size, positive_ratio=batch_positive_ratio,
+            ),
+        )
+        val_loader = DataLoader(EmbeddingDataset(X_va, y_va), batch_size=batch_size)
+        model = Classifier(X_tr.shape[1], positive_ratio=y_tr.mean()).to(device)
+        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+        # Same schedule as k_fold_cv. Val loss / accuracy pool every threshold's val rows.
+        train_losses, train_accs, train_interval_losses = [], [], []
+        val_losses, val_accs, val_epochs = [], [], []
+        for epoch in range(1, epochs + 1):
+            train_losses.append(_run_epoch(
+                model, train_loader, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses
+            ))
+            train_accs.append(_evaluate(model, train_loader, device)['accuracy'])
+            if epoch % 5 == 0:
+                val_losses.append(_run_epoch(model, val_loader, device, None, use_focal_loss, alpha, gamma))
+                val_accs.append(_evaluate(model, val_loader, device)['accuracy'])
+                val_epochs.append(epoch)
+        shared_curves = {
+            'train_losses': train_losses,
+            'train_accs': train_accs,
+            'train_interval_losses': train_interval_losses,
+            'val_losses': val_losses,
+            'val_accs': val_accs,
+            'val_epochs': val_epochs,
+        }
+        if output_dir:
+            prefix = os.path.join(output_dir, f'fold_{fold + 1}')
+            _save_loss_curve(train_losses, val_losses, val_epochs, f'{prefix}_loss.png')
+            _save_interval_loss_curve(train_interval_losses, f'{prefix}_interval_loss.png')
+
+        # Score each threshold on its own val rows: same windows, different code.
+        fold_probs = []
+        for j, t in enumerate(thresholds):
+            rows = thr_va == j
+            val_result = _evaluate(
+                model, DataLoader(EmbeddingDataset(X_va[rows], y_va[rows]), batch_size=batch_size), device
+            )
+            labels_t, probs_t = val_result['labels'], val_result['probs']
+            metrics = {name: val_result[name] for name in ('accuracy', 'precision', 'recall', 'f1', 'auc', 'average_precision', 'prevalence')}
+            pr_curve = _compute_pr_curve(labels_t, probs_t)
+            roc_curve_data = _compute_roc_curve(labels_t, probs_t)
+            per_t[t]['fold_metrics'].append(metrics)
+            per_t[t]['fold_curve_data'].append({**shared_curves, 'pr_curve': pr_curve, 'roc_curve': roc_curve_data})
+            per_t[t]['y_true'].append(labels_t)
+            per_t[t]['y_probs'].append(probs_t)
+            fold_probs.append(probs_t)
+
+            if output_dir:
+                prefix = os.path.join(t_dirs[t], f'fold_{fold + 1}')
+                _plot_pr_curve(pr_curve, f'{prefix}_pr.png')
+                _plot_roc_curve(roc_curve_data, f'{prefix}_roc.png')
+                fold_cm = _confusion_matrix_counts(labels_t, _predictions_from_probs(probs_t))
+                _save_confusion_matrix_plot(
+                    fold_cm, f'{prefix}_confusion_matrix.png',
+                    title=f'{t}d fold {fold + 1} validation confusion matrix (threshold={DECISION_THRESHOLD})',
+                )
+            tprint(
+                f"  {t}d: F1={metrics['f1']:.3f} | Recall={metrics['recall']:.3f} | "
+                f"AP={metrics['average_precision']:.3f} | AUC={metrics['auc']:.3f} "
+                f"(baseline AP={metrics['prevalence']:.3f}) | mean prob={probs_t.mean():.3f}"
+            )
+
+        # Labels are nested, so a window's predicted risk should not drop as the horizon grows.
+        tprint(
+            f"  val windows with risk({thresholds[0]}d) > risk({thresholds[-1]}d): "
+            f"{np.mean(fold_probs[0] > fold_probs[-1]):.1%}"
+        )
+        # Rows are repeated once per threshold; free them before the next fold builds its own.
+        del X_tr, y_tr, X_va, y_va, train_loader, val_loader
+
+    # Loss / accuracy curves belong to the one shared model, so they are saved once.
+    shared_paths = {}
+    if output_dir:
+        all_folds = per_t[thresholds[0]]['fold_curve_data']
+        shared_paths['loss'] = _save_cumulative_loss_curve(all_folds, output_dir, k)
+        shared_paths['accuracy'] = _save_cumulative_accuracy_curve(all_folds, output_dir, k)
+
+    # Per-threshold summary and pooled-fold plots, in the same format as k_fold_cv.
+    results = {}
+    for t in thresholds:
+        fold_metrics = per_t[t]['fold_metrics']
+        fold_curve_data = per_t[t]['fold_curve_data']
+        avg = {key: float(np.nanmean([f[key] for f in fold_metrics])) for key in fold_metrics[0]}
+        std = {key: float(np.nanstd([f[key] for f in fold_metrics])) for key in fold_metrics[0]}
+
+        cumulative_curves = dict(shared_paths)
+        fold_probabilities = None
+        if output_dir:
+            fold_probabilities, _ = _save_fold_probabilities(
+                per_t[t]['y_true'], per_t[t]['y_probs'],
+                [fd['pr_curve'] for fd in fold_curve_data],
+                [fd['roc_curve'] for fd in fold_curve_data],
+                t_dirs[t], k,
+            )
+            y_folds, p_folds = fold_probabilities['y_true_folds'], fold_probabilities['y_score_folds']
+            cumulative_curves['roc'] = _save_cumulative_roc_added(y_folds, p_folds, t_dirs[t], k)
+            cumulative_curves['pr'] = _save_cumulative_pr_added(y_folds, p_folds, t_dirs[t], k)
+            # As in k_fold_cv, the cumulative CM uses the PR-derived ~80% recall cutoff.
+            cumulative_curves['confusion_matrix'] = _save_cumulative_confusion_matrix(
+                y_folds, p_folds, t_dirs[t], cumulative_curves['pr']['threshold']
+            )
+
+        tprint(f"\n{t}d average metrics (shared model)")
+        for key in avg:
+            tprint(f'  {key:18s}: {avg[key]:.4f} ± {std[key]:.4f}')
+        results[t] = {
+            'avg': avg,
+            'std': std,
+            'fold_metrics': fold_metrics,
+            'fold_curve_data': fold_curve_data,
+            'cumulative_curves': cumulative_curves,
+            'fold_probabilities': fold_probabilities,
+        }
+    return results
+
+
+def train_and_save_results_multi_threshold(
+    embeddings,
+    labels_by_threshold,
+    baby_ids,
+    use_focal_loss=True,
+    gamma=2.0,
+    loss_name='Focal Loss',
+    k=5,
+    epochs=50,
+    batch_size=400,
+    lr=0.0006,
+    output_suffix='',
+):
+    """Train ONE model for all thresholds and write one results pickle per threshold.
+
+    Pickles keep the train_and_save_results keys (plus 'thresholds') and are
+    named results_{N}d_{focal|ce}{suffix}_multi.pkl, so they load next to the
+    per-threshold results for comparison.
+    """
+    thresholds = sorted(labels_by_threshold)
+    tprint(f"\n{'=' * 80}\nThresholds: {thresholds} days, one shared model ({loss_name})\n{'=' * 80}")
+
+    # Same rule as train_and_save_results (2 × labelled positive rate), over every threshold's rows.
+    pooled_pos_rate = float(np.mean([labels_by_threshold[t] for t in thresholds]))
+    batch_positive_ratio = min(2.0 * pooled_pos_rate, 1.0)
+    tprint(f"Train batch positive ratio: {batch_positive_ratio:.4f} (2 × pooled labeled rate {pooled_pos_rate:.4f})")
+
+    loss_suffix = 'focal' if use_focal_loss else 'ce'
+    suffix = output_suffix + MULTI_THRESHOLD_SUFFIX
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    output_dir = str(RESULTS_DIR / f'training_curves_{loss_suffix}{suffix}')
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    tprint(f"Kfold device: {device}")
+
+    results = k_fold_cv_multi_threshold(
+        embeddings,
+        labels_by_threshold,
+        baby_ids,
+        k=k,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        device=device,
+        use_focal_loss=use_focal_loss,
+        gamma=gamma,
+        output_dir=output_dir,
+        batch_positive_ratio=batch_positive_ratio,
+    )
+
+    for t, result in results.items():
+        filename = str(RESULTS_DIR / f'results_{t}d_{loss_suffix}{suffix}.pkl')
+        with open(filename, 'wb') as f:
+            pl.dump(
+                {
+                    **result,
+                    'curve_output_dir': os.path.join(output_dir, f'{t}d'),
+                    'loss_type': loss_name,
+                    'gamma': gamma if use_focal_loss else None,
+                    'thresholds': thresholds,
+                },
+                f,
+            )
+        tprint(f'Saved: {filename}')
+    tprint(f'Saved curves: {output_dir}/')
+
+    return results
