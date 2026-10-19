@@ -1,0 +1,38 @@
+# Transformer multi-threshold classify. Labelled caches only.
+# One model per layout, all three horizons inside that model.
+# Uncomment ONE shell line. Each layout writes results_transformerclassifier/<layout>/.
+# That folder sits next to results/. The job returns it, so the MLP plots stay put.
+# Concat attention is the large one (3072 tokens, batch 32) and may run out
+# of GPU memory.
+
+stream_output = True
+stream_error  = True
+
+# seasonal
+shell = mkdir -p timeseries_with_chronos/results_transformerclassifier && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/transformer_classifier.py --layout seasonal --output-dir timeseries_with_chronos/results_transformerclassifier
+# fine_grained
+#shell = mkdir -p timeseries_with_chronos/results_transformerclassifier && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/transformer_classifier.py --layout fine_grained --output-dir timeseries_with_chronos/results_transformerclassifier
+# concat
+#shell = mkdir -p timeseries_with_chronos/results_transformerclassifier && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/transformer_classifier.py --layout concat --output-dir timeseries_with_chronos/results_transformerclassifier
+
+container_image = osdf:///chtc/staging/a/agoyal33/chronos4.sif
+
+gpus_maximum_capability = 9.0
+should_transfer_files = YES
+# Repo already holds the labelled roster and the embedding caches.
+transfer_input_files = /home/agoyal33/timeseries_with_chronos
+
+transfer_output_files = timeseries_with_chronos/results_transformerclassifier
+
+output = /home/agoyal33/condor_logs/transformer_$(Cluster)_$(Process).out
+error  = /home/agoyal33/condor_logs/transformer_$(Cluster)_$(Process).err
+log    = /home/agoyal33/condor_logs/transformer_$(Cluster)_$(Process).log
+
+request_gpus = 1
+request_cpus   = 2
+request_memory = 5GB
+request_disk   = 20GB
+
++WantGPULab = true
+
+queue 1

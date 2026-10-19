@@ -42,12 +42,39 @@ OVERLAP_PERCENTAGE_NICU = 0.90
 MAX_METADATA_WINDOWS_NON_NICU = 50
 MAX_METADATA_WINDOWS_NICU = 500
 
+# train --windows: which metadata sources Step 2 samples from.
+# uniform = window_metadata.pkl only (every candidate may be selected).
+# hitrate = also window_metadata_threshold.pkl (only candidates passing the
+#           hit-rate check below), sampled separately and merged.
+WINDOWS_UNIFORM = 'uniform'
+WINDOWS_HITRATE = 'hitrate'
+WINDOW_MODE_CHOICES = (WINDOWS_UNIFORM, WINDOWS_HITRATE)
+
+# Step 1 settings for window_metadata_threshold.pkl; kept separate from the
+# uniform ones above so the two sources can be tuned independently.
+OVERLAP_PERCENTAGE_NON_NICU_THRESHOLD = 0.0
+OVERLAP_PERCENTAGE_NICU_THRESHOLD = 0.90
+MAX_METADATA_WINDOWS_NON_NICU_THRESHOLD = 50
+MAX_METADATA_WINDOWS_NICU_THRESHOLD = 500
+
+# Hit-rate check on the 960 WINDOW_SIZE_SECONDS bins of one 80h window.
+# A bin passes if its rows with finite HR and SpO2 reach this fraction of the
+# rows it should hold (bin width / file's median sampling gap), so gaps count.
+HIT_RATE_MIN_BIN_FRACTION = 0.5
+# The 80h window is kept only if at least this many of its 960 bins pass.
+HIT_RATE_MIN_VALID_BINS = 672
+
 # --- Step 2: sampling (sampling.py) ---
 # How many windows to keep per baby after downsampling
 NUM_SAMPLE_WINDOWS_NON_NICU = 15
 NUM_SAMPLE_WINDOWS_NICU = 200
 # Fraction of NICU sample slots allocated to the late (pre-death) half of timeline
 NICU_LATE_WINDOW_BIAS = 0.95
+
+# Step 2 settings for sampling window_metadata_threshold.pkl (hitrate mode).
+NUM_SAMPLE_WINDOWS_NON_NICU_THRESHOLD = 15
+NUM_SAMPLE_WINDOWS_NICU_THRESHOLD = 200
+NICU_LATE_WINDOW_BIAS_THRESHOLD = 0.95
 
 # --- Step 3: binning modes (how one 80h sample is sliced before Chronos) ---
 BINNING_SEASONAL = 'seasonal'
@@ -133,6 +160,14 @@ def classify_mix_suffix(include_labeled, sites):
 # Unlabeled parquet age_us is microseconds. Same geometry as labelled, × 1e6.
 # Do not convert age_us to seconds.
 US_PER_SECOND = 1_000_000
+# Unlabelled hit rate uses this fixed step instead of a per-file median gap.
+# site_1 and site_3 are 2s (0.5 Hz); site_2 and site_4 are 1s (1 Hz).
+UNLABELED_SAMPLE_GAP_US = {
+    'site_1': 2 * US_PER_SECOND,
+    'site_2': 1 * US_PER_SECOND,
+    'site_3': 2 * US_PER_SECOND,
+    'site_4': 1 * US_PER_SECOND,
+}
 CONTEXT_SIZE_US = CONTEXT_SIZE_SECONDS * US_PER_SECOND
 WINDOW_SIZE_US = WINDOW_SIZE_SECONDS * US_PER_SECOND
 FG_CONTEXT_SIZE_US = FG_CONTEXT_SIZE_SECONDS * US_PER_SECOND

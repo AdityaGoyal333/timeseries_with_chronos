@@ -1,53 +1,127 @@
 # CHTC GPU train. Unlabeled: one site tar per job (not vitals_multi.tar).
 # clean_data.sh removes data/download only; pickles under data/unlabeled/site_i stay.
+#
+# --windows uniform : append new candidates to window_metadata.pkl, then sample that file.
+# --windows hitrate : append new candidates to window_metadata_threshold.pkl, then sample that file.
+# Both append unseen windows to the same windows_to_embed.pkl and
+# sampled_windows_all_thresholds.pkl. A window already stored is left as it is.
+# One job at a time per source (labelled, or one site_i). Two jobs for the same
+# source both return that directory, and the later return replaces the earlier one.
+# Different sources write different directories and may run together.
+#
+# Uncomment ONE shell line, then set the matching input tar and output block below.
+# Each line is labelled: source, mode, windows.
 
 stream_output = True
 stream_error  = True
 
-# labeled seasonal (transfer vitals_old.tar, not a site tar)
-#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source labeled --mode seasonal && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+# ---------------- labelled (transfer vitals_old.tar) ----------------
+# labelled, seasonal, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source labelled --mode seasonal --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
-# labeled fine grained (transfer vitals_old.tar)
-#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source labeled --mode fine_grained && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+# labelled, seasonal, hitrate
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source labelled --mode seasonal --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
-# unlabeled site_1 
-#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_1 --mode fine_grained && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
-# shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_1 --mode seasonal && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+# labelled, fine_grained, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source labelled --mode fine_grained --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
+# labelled, fine_grained, hitrate
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source labelled --mode fine_grained --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
-# unlabeled site_2
-#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_2 --mode fine_grained && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
-#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_2 --mode seasonal && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+# ---------------- unlabelled site_1 (transfer vitals_site_1_unlabelled.tar + outcomes.parquet) ----------------
+# site_1, seasonal, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_1 --mode seasonal --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
+# site_1, seasonal, hitrate
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_1 --mode seasonal --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
-# unlabeled site_3
-#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_3 --mode fine_grained && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
-#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_3 --mode seasonal && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+# site_1, fine_grained, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_1 --mode fine_grained --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
+# site_1, fine_grained, hitrate
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_1 --mode fine_grained --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
-# unlabeled site_4
-shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_4 --mode fine_grained && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
-#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_4 --mode seasonal && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+# ---------------- unlabelled site_2 ----------------
+# site_2, seasonal, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_2 --mode seasonal --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# site_2, seasonal, hitrate
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_2 --mode seasonal --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# site_2, fine_grained, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_2 --mode fine_grained --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# site_2, fine_grained, hitrate
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_2 --mode fine_grained --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# ---------------- unlabelled site_3 ----------------
+# site_3, seasonal, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_3 --mode seasonal --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# site_3, seasonal, hitrate
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_3 --mode seasonal --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# site_3, fine_grained, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_3 --mode fine_grained --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# site_3, fine_grained, hitrate
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_3 --mode fine_grained --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# ---------------- unlabelled site_4 ----------------
+# site_4, seasonal, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_4 --mode seasonal --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# site_4, seasonal, hitrate
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_4 --mode seasonal --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# site_4, fine_grained, uniform
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_4 --mode fine_grained --windows uniform && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# site_4, fine_grained, hitrate
+shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py train --source site_4 --mode fine_grained --windows hitrate && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
 
 container_image =  osdf:///chtc/staging/a/agoyal33/chronos4.sif
 
-should_transfer_files = YES
-# Switch vitals_site_N_unlabelled.tar to match the uncommented --source site_N line.
+# PyTorch 2.5.0+cu121 in chronos4.sif has no kernel past compute capability 9.0.
+gpus_maximum_capability = 9.0
 
-# Labeled jobs: osdf:///chtc/staging/a/agoyal33/vitals_old.tar (no outcomes needed).
+should_transfer_files = YES
+
+when_to_transfer_output = ON_SUCCESS
+success_exit_code = 0
+
+# ---------------- inputs ----------------
+# Unlabeled jobs: switch vitals_site_N_unlabelled.tar to match the uncommented --source site_N line.
 transfer_input_files = /home/agoyal33/timeseries_with_chronos, osdf:///chtc/staging/a/agoyal33/vitals_site_4_unlabelled.tar,  osdf:///chtc/staging/a/agoyal33/outcomes.parquet
 
-transfer_output_files = timeseries_with_chronos/data
+# Labeled jobs: osdf:///chtc/staging/a/agoyal33/vitals_old.tar (no outcomes needed).
+#transfer_input_files = /home/agoyal33/timeseries_with_chronos, osdf:///chtc/staging/a/agoyal33/vitals_old.tar
 
-output = logs/gpu_$(Cluster)_$(Process).out
-error  = logs/gpu_$(Cluster)_$(Process).err
-log    = logs/gpu_$(Cluster)_$(Process).log
+# ---------------- outputs ----------------
+# Each job returns ONLY its own data folder, so jobs for different sources can run
+# in parallel without a stale copy of another source's folder overwriting it.
+# HTCondor drops the returned folder into initialdir under its last name only,
+# so initialdir must be that folder's parent on the submit side.
+# Still run seasonal and fine_grained for the SAME source one after the other:
+# both return that folder, each with a stale copy of the other's embedding cache.
+
+# Labeled jobs:
+#initialdir            = /home/agoyal33/timeseries_with_chronos/data
+#transfer_output_files = timeseries_with_chronos/data/labelled
+
+# Unlabeled jobs: switch site_N to match the uncommented --source site_N line.
+initialdir            = /home/agoyal33/timeseries_with_chronos/data/unlabelled
+transfer_output_files = timeseries_with_chronos/data/unlabelled/site_4
+
+output = /home/agoyal33/condor_logs/gpu_$(Cluster)_$(Process).out
+error  = /home/agoyal33/condor_logs/gpu_$(Cluster)_$(Process).err
+log    = /home/agoyal33/condor_logs/gpu_$(Cluster)_$(Process).log
 
 request_gpus = 1
 request_cpus   = 4
-request_memory = 20GB
-request_disk   = 100GB
+request_memory = 5GB
+request_disk   = 60GB
 
 +WantGPULab = true
 

@@ -3,7 +3,8 @@
 Pipeline role
 -------------
 Same per-baby counts and NICU late bias as labeled sampling. Death time is
-left NaN; classify fills 0/1 for NICU rows later.
+left NaN; classify fills 0/1 for NICU rows later. main.py passes this mode's
+metadata file and this mode's counts. It appends only windows not already stored.
 
 Outputs (written by main under data/unlabeled/site_i/)
 -------
@@ -23,8 +24,14 @@ from constants import (
 from log_utils import tprint
 
 
-def sample_windows_once(metadata_df):
-    """Downsample unlabeled metadata windows (class-balance aware, no labels)."""
+def sample_windows_once(metadata_df,
+                        n_non_nicu=NUM_SAMPLE_WINDOWS_NON_NICU,
+                        n_nicu=NUM_SAMPLE_WINDOWS_NICU,
+                        late_bias=NICU_LATE_WINDOW_BIAS):
+    """Downsample unlabeled metadata windows (class-balance aware, no labels).
+
+    Defaults are the uniform-source settings; the threshold source passes its own.
+    """
     tprint("\n" + "=" * 80)
     tprint(" " * 12 + "STEP 2 (UNLABELED): SAMPLING WINDOWS")
     tprint("=" * 80 + "\n")
@@ -38,7 +45,7 @@ def sample_windows_once(metadata_df):
     for baby_id in non_nicu_babies:
         baby_windows = metadata_df[metadata_df['baby_id'] == baby_id]
         n_available = len(baby_windows)
-        n_needed = NUM_SAMPLE_WINDOWS_NON_NICU
+        n_needed = n_non_nicu
 
         if n_available <= n_needed:
             selected = baby_windows.copy()
@@ -66,7 +73,7 @@ def sample_windows_once(metadata_df):
     for baby_id in nicu_babies:
         baby_windows = metadata_df[metadata_df['baby_id'] == baby_id].sort_values('window_start')
         n_available = len(baby_windows)
-        n_needed = NUM_SAMPLE_WINDOWS_NICU
+        n_needed = n_nicu
 
         if n_available <= n_needed:
             selected = baby_windows.copy()
@@ -77,7 +84,7 @@ def sample_windows_once(metadata_df):
             early_windows = baby_windows.iloc[:midpoint]
             late_windows = baby_windows.iloc[midpoint:]
 
-            n_late = int(n_needed * NICU_LATE_WINDOW_BIAS)
+            n_late = int(n_needed * late_bias)
             n_early = n_needed - n_late
             selected_windows = []
 
@@ -109,7 +116,10 @@ def sample_windows_once(metadata_df):
         tprint("")
 
     if not all_sampled_windows:
-        raise ValueError("No unlabeled windows to sample. Check parquet + outcomes join.")
+        tprint(f"{'=' * 80}")
+        tprint("✓ Total sampled windows: 0")
+        tprint(f"{'=' * 80}\n")
+        return metadata_df.iloc[0:0].copy()
 
     sampled_windows_df = pd.concat(all_sampled_windows, ignore_index=True)
 
@@ -117,7 +127,7 @@ def sample_windows_once(metadata_df):
     tprint(f"✓ Total sampled windows: {len(sampled_windows_df)}")
     tprint(f"  Non-NICU: {len(sampled_windows_df[sampled_windows_df['baby_type'] == 'NON_NICU'])}")
     tprint(f"  NICU: {len(sampled_windows_df[sampled_windows_df['baby_type'] == 'NICU'])}")
-    tprint(f"  Bias applied: {NICU_LATE_WINDOW_BIAS * 100:.0f}% late, {(1 - NICU_LATE_WINDOW_BIAS) * 100:.0f}% early")
+    tprint(f"  Bias applied: {late_bias * 100:.0f}% late, {(1 - late_bias) * 100:.0f}% early")
     tprint(f"{'=' * 80}\n")
 
     return sampled_windows_df
@@ -160,8 +170,19 @@ def assign_labels_for_all_thresholds(sampled_windows_df):
     return all_labeled_df, unique_windows_df
 
 
-def sample_and_label_all_thresholds(metadata_df):
-    """Downsample, then attach 0/NaN labels for all thresholds."""
-    sampled_windows_df = sample_windows_once(metadata_df)
+def sample_and_label_all_thresholds(metadata_df,
+                                    n_non_nicu=NUM_SAMPLE_WINDOWS_NON_NICU,
+                                    n_nicu=NUM_SAMPLE_WINDOWS_NICU,
+                                    late_bias=NICU_LATE_WINDOW_BIAS):
+    """Sample one metadata file, then attach 0/NaN labels for every threshold.
+
+    The caller passes the counts for this mode. An empty sample labels nothing.
+    """
+    sampled_windows_df = sample_windows_once(
+        metadata_df, n_non_nicu=n_non_nicu, n_nicu=n_nicu, late_bias=late_bias,
+    )
+    if len(sampled_windows_df) == 0:
+        tprint("✓ No windows sampled; nothing to label\n")
+        return sampled_windows_df, sampled_windows_df.copy()
     return assign_labels_for_all_thresholds(sampled_windows_df)
 

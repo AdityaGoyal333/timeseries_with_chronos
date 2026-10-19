@@ -8,23 +8,34 @@ Does not implement those steps; it chooses which ones to run.
 Commands
 --------
   train --source labeled|site_1|site_2|site_3|site_4 --mode seasonal|fine_grained
-      Metadata + sampling if missing, then embeddings for that mode only.
+        [--windows uniform|hitrate]
+      Each run scans recordings and appends candidates that are not already in
+      that mode's metadata file. uniform writes window_metadata.pkl. hitrate
+      writes window_metadata_threshold.pkl and does not touch the uniform file.
+      The whole metadata file is then sampled, and unseen windows are appended
+      to the shared windows_to_embed.pkl and sampled_windows_all_thresholds.pkl.
+      Embeddings are generated only for keys missing from that mode's cache.
       site_* is unlabeled (one dataset per site). Death-proximity labels are
       0 (survivors) or NaN (died); classify fills NaN later.
   classify --head singular --mode …
       Join Step 2 labels to cache(s), train MLP. Default train+eval = labeled.
       --sites site_i … adds unlabeled to train. --no-labeled requires --sites
       (eval stays labeled). Concat ignores --mode.
+      --multi-threshold trains ONE MLP for all THRESHOLDS_DAYS (one-hot
+      threshold code appended to each embedding). Labelled only.
 
 Outputs (via callees; paths from repo root via __file__, not cwd)
 --------------------------------------------------------
   data/labeled/window_metadata.pkl, windows_to_embed.pkl, sampled_windows_all_thresholds.pkl
+  data/labeled/window_metadata_threshold.pkl  (train --windows hitrate only)
   data/labeled/embeddings_global[_fine_grained].pkl
   data/unlabeled/site_i/window_metadata.pkl, windows_to_embed.pkl, sampled_windows_all_thresholds.pkl
   data/unlabeled/site_i/embeddings_global[_fine_grained].pkl
   results/labels_{N}d[_fine_grained|_concat].pkl
   results/results_{N}d_{focal|ce}[_fine_grained|_concat][_lab|_unlab_site_i].pkl
   results/training_curves_{N}d_{focal|ce}[_fine_grained|_concat][_lab|_unlab_site_i]
+  results/results_{N}d_{focal|ce}[_fine_grained|_concat]_multi.pkl      (--multi-threshold)
+  results/training_curves_{focal|ce}[_fine_grained|_concat]_multi/{N}d  (--multi-threshold)
 """
 
 import argparse
@@ -34,7 +45,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from labelled.sampling import sample_and_label_all_thresholds
+from labelled.sampling import (
+    LABEL_KEY_COLUMNS,
+    WINDOW_KEY_COLUMNS,
+    append_missing_rows,
+    sample_and_label_all_thresholds,
+)
 from labelled.training_data import (
     ensure_embeddings_for_windows,
     output_suffix,
@@ -45,17 +61,26 @@ from labelled.window_metadata import generate_all_window_metadata
 from unlabelled.sampling_unlabeled import sample_and_label_all_thresholds as sample_and_label_unlabeled
 from unlabelled.training_unlabeled import ensure_embeddings_for_windows as ensure_embeddings_unlabeled
 from unlabelled.window_metadata_unlabeled import generate_all_window_metadata as generate_all_window_metadata_unlabeled
-from train_classifier import train_and_save_results
+from train_classifier import train_and_save_results, train_and_save_results_multi_threshold
 from constants import (
     BINNING_CHOICES,
     HEAD_CHOICES,
     HEAD_CONCAT,
     HEAD_SINGULAR,
     LABELED_DIR,
+    NICU_LATE_WINDOW_BIAS,
+    NICU_LATE_WINDOW_BIAS_THRESHOLD,
+    NUM_SAMPLE_WINDOWS_NICU,
+    NUM_SAMPLE_WINDOWS_NICU_THRESHOLD,
+    NUM_SAMPLE_WINDOWS_NON_NICU,
+    NUM_SAMPLE_WINDOWS_NON_NICU_THRESHOLD,
     OUTCOMES_PATH,
     SITE_CHOICES,
     SOURCE_CHOICES,
     THRESHOLDS_DAYS,
+    WINDOW_MODE_CHOICES,
+    WINDOWS_HITRATE,
+    WINDOWS_UNIFORM,
     classify_mix_suffix,
     unlabeled_pickle_dir,
     unlabeled_vitals_dir,
@@ -72,8 +97,6 @@ VITALS_DIR = (DATA_DIR / "download" / "Vitals").resolve()
 VITALS_FILES = list(VITALS_DIR.glob("*.mat"))
 VITALS_FILES = [str(f) for f in VITALS_FILES]
 
-WINDOW_METADATA_PATH = (LABELED_DIR / 'window_metadata.pkl').resolve()
-WINDOWS_TO_EMBED_PATH = (LABELED_DIR / 'windows_to_embed.pkl').resolve()
 SAMPLED_WINDOWS_ALL_THRESHOLDS_PATH = (LABELED_DIR / 'sampled_windows_all_thresholds.pkl').resolve()
 
 
@@ -155,87 +178,186 @@ def _discover_parquet_files(site):
     return nicu_files, non_nicu_files
 
 
-def _ensure_steps_1_and_2():
-    """Load or create shared 80h metadata and labeled samples.
+def _read_table(path):
+    """Load a dataframe pickle. A missing file is empty. An unreadable file stops the run."""
+    if not os.path.exists(path):
+        return None
+    try:
+        return pd.read_pickle(path)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Cannot read {path}. It was left in place; fix it before rerunning. "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
 
-    Mode-independent: seasonal and fine-grained reuse the same windows and
-    labels. Skip is keyed on windows_to_embed.pkl (existing contract), not
-    on sampled_windows_all_thresholds.pkl.
+
+def _write_table(df, path):
+    """Atomically replace a dataframe pickle. A killed job keeps the previous file."""
+    path = Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    df.to_pickle(tmp)
+    os.replace(tmp, path)
+
+
+def _metadata_path(directory, window_mode):
+    """uniform and hitrate keep separate candidate files. Downstream files are shared."""
+    name = 'window_metadata_threshold.pkl' if window_mode == WINDOWS_HITRATE else 'window_metadata.pkl'
+    return directory / name
+
+
+def _sample_counts(window_mode):
+    """(n_non_nicu, n_nicu, late_bias) for this mode. The sampler itself is the same."""
+    if window_mode == WINDOWS_HITRATE:
+        return (
+            NUM_SAMPLE_WINDOWS_NON_NICU_THRESHOLD,
+            NUM_SAMPLE_WINDOWS_NICU_THRESHOLD,
+            NICU_LATE_WINDOW_BIAS_THRESHOLD,
+        )
+    return (NUM_SAMPLE_WINDOWS_NON_NICU, NUM_SAMPLE_WINDOWS_NICU, NICU_LATE_WINDOW_BIAS)
+
+
+def _append_metadata(path, generated):
+    """Append scanned candidates whose window key is not already in this mode's file.
+
+    Existing rows stay, including ones a later setting change would not regenerate.
+    """
+    existing = _read_table(path)
+    n_stored = 0 if existing is None else len(existing)
+    combined = append_missing_rows(existing, generated, WINDOW_KEY_COLUMNS)
+    n_added = len(combined) - n_stored
+    if existing is None or n_added:
+        _write_table(combined, path)
+    tprint(f"✓ Metadata {path.name}: {n_stored} stored, {len(generated)} scanned, {n_added} appended")
+    return combined
+
+
+def _append_shared(windows_path, labels_path, labeled_df, unique_df):
+    """Append sampled windows missing from each shared file. The files are checked separately.
+
+    A window already in windows_to_embed.pkl can still gain a missing threshold row,
+    and a window already labeled can still be added to windows_to_embed.pkl.
+    An empty sample leaves both files untouched.
+    """
+    if unique_df is None or len(unique_df) == 0:
+        tprint("✓ Sampled 0 windows; windows_to_embed and labels unchanged")
+        existing = _read_table(windows_path)
+        return existing if existing is not None else pd.DataFrame()
+
+    existing_windows = _read_table(windows_path)
+    existing_labels = _read_table(labels_path)
+    n_windows = 0 if existing_windows is None else len(existing_windows)
+    n_labels = 0 if existing_labels is None else len(existing_labels)
+    windows = append_missing_rows(existing_windows, unique_df, WINDOW_KEY_COLUMNS)
+    labels = append_missing_rows(existing_labels, labeled_df, LABEL_KEY_COLUMNS)
+    if existing_windows is None or len(windows) != n_windows:
+        _write_table(windows, windows_path)
+    if existing_labels is None or len(labels) != n_labels:
+        _write_table(labels, labels_path)
+    tprint(f"✓ windows_to_embed: {n_windows} stored, {len(windows) - n_windows} appended")
+    tprint(
+        f"✓ sampled_windows_all_thresholds: {n_labels} stored, "
+        f"{len(labels) - n_labels} appended"
+    )
+    return windows
+
+
+def _exclude_stored_windows(metadata_df, windows_path):
+    """Return metadata rows whose window is not already in windows_to_embed.
+
+    The metadata file on disk is left as it is. A stored window is identified
+    by mat_file, window_start, and window_end, the same key the append uses.
+    Those rows are removed before sampling so they do not take a 15 or 200 slot.
+    """
+    stored = _read_table(windows_path)
+    if stored is None or len(stored) == 0 or len(metadata_df) == 0:
+        return metadata_df
+    stored_keys = set(stored[WINDOW_KEY_COLUMNS].itertuples(index=False, name=None))
+    keep = [
+        key not in stored_keys
+        for key in metadata_df[WINDOW_KEY_COLUMNS].itertuples(index=False, name=None)
+    ]
+    eligible = metadata_df.loc[keep]
+    n_stored = len(metadata_df) - len(eligible)
+    tprint(
+        f"✓ Sample pool: {len(metadata_df)} metadata rows, "
+        f"{n_stored} already in windows_to_embed, {len(eligible)} eligible"
+    )
+    return eligible
+
+
+def _accumulate_windows(directory, window_mode, generate, sample_and_label):
+    """Scan this mode's metadata, sample windows not yet stored, then append them.
+
+    windows_to_embed.pkl is the list of windows already chosen. Rows in it are
+    dropped only from the in-memory sample pool. A window already chosen is not
+    picked again, so a missing 3, 5, or 7 day label for it is not backfilled.
+    """
+    generated = generate(window_mode)
+    metadata_df = _append_metadata(_metadata_path(directory, window_mode), generated)
+    windows_path = directory / 'windows_to_embed.pkl'
+    labels_path = directory / 'sampled_windows_all_thresholds.pkl'
+    # A scan that rejects every recording can return a frame with no columns.
+    if 'baby_type' not in metadata_df.columns or len(metadata_df) == 0:
+        tprint("✓ No metadata rows to sample")
+        empty = metadata_df.iloc[0:0]
+        return _append_shared(windows_path, labels_path, empty, empty)
+    eligible = _exclude_stored_windows(metadata_df, windows_path)
+    if len(eligible) == 0:
+        tprint("✓ No new metadata rows to sample")
+        empty = eligible.iloc[0:0]
+        return _append_shared(windows_path, labels_path, empty, empty)
+    n_non_nicu, n_nicu, late_bias = _sample_counts(window_mode)
+    labeled_df, unique_df = sample_and_label(
+        eligible, n_non_nicu=n_non_nicu, n_nicu=n_nicu, late_bias=late_bias,
+    )
+    return _append_shared(windows_path, labels_path, labeled_df, unique_df)
+
+
+def _ensure_steps_1_and_2(window_mode=WINDOWS_UNIFORM):
+    """Append labelled candidates for this mode, then append any newly sampled windows.
+
+    Seasonal and fine-grained share these windows. Each embeds its own cache.
     """
     LABELED_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Step 1: candidate 80h windows per baby.
-    if os.path.exists(WINDOW_METADATA_PATH):
-        metadata_df = pd.read_pickle(WINDOW_METADATA_PATH)
-        tprint(f"✓ Loaded metadata: {len(metadata_df)} windows\n")
-    else:
+    def generate(mode):
         nicu_files, non_nicu_files = _discover_mat_files()
-        metadata_df = generate_all_window_metadata(nicu_files, non_nicu_files)
-        metadata_df.to_pickle(WINDOW_METADATA_PATH)
-        tprint(f"✓ Saved: {WINDOW_METADATA_PATH}\n")
+        return generate_all_window_metadata(nicu_files, non_nicu_files, mode)
 
-    # Step 2: downsample + write unique windows and the full labeled table.
-    if os.path.exists(WINDOWS_TO_EMBED_PATH):
-        unique_windows_df = pd.read_pickle(WINDOWS_TO_EMBED_PATH)
-        tprint(f"✓ Loaded sampled windows: {len(unique_windows_df)}\n")
-    else:
-        all_labeled_df, unique_windows_df = sample_and_label_all_thresholds(metadata_df)
-        unique_windows_df.to_pickle(WINDOWS_TO_EMBED_PATH)
-        tprint(f"✓ Saved: {WINDOWS_TO_EMBED_PATH}")
-        all_labeled_df.to_pickle(SAMPLED_WINDOWS_ALL_THRESHOLDS_PATH)
-        tprint(f"✓ Saved: {SAMPLED_WINDOWS_ALL_THRESHOLDS_PATH}")
-
-    return unique_windows_df
+    return _accumulate_windows(LABELED_DIR, window_mode, generate, sample_and_label_all_thresholds)
 
 
-def _ensure_unlabeled_steps_1_and_2(site):
-    """Load or create unlabeled 80h metadata, unique windows, and the 0/NaN roster.
-
-    Skip is keyed on data/unlabeled/site_i/windows_to_embed.pkl.
-    """
+def _ensure_unlabeled_steps_1_and_2(site, window_mode=WINDOWS_UNIFORM):
+    """Same append rules as labelled, under data/unlabelled/site_i/."""
     pickle_dir = unlabeled_pickle_dir(site)
     pickle_dir.mkdir(parents=True, exist_ok=True)
-    metadata_path = pickle_dir / 'window_metadata.pkl'
-    windows_path = pickle_dir / 'windows_to_embed.pkl'
-    thresholds_path = pickle_dir / 'sampled_windows_all_thresholds.pkl'
 
-    if os.path.exists(metadata_path):
-        metadata_df = pd.read_pickle(metadata_path)
-        tprint(f"✓ Loaded unlabeled metadata ({site}): {len(metadata_df)} windows\n")
-    else:
+    def generate(mode):
         nicu_files, non_nicu_files = _discover_parquet_files(site)
-        metadata_df = generate_all_window_metadata_unlabeled(nicu_files, non_nicu_files)
-        metadata_df.to_pickle(metadata_path)
-        tprint(f"✓ Saved: {metadata_path}\n")
+        return generate_all_window_metadata_unlabeled(
+            nicu_files, non_nicu_files, mode, site=site
+        )
 
-    if os.path.exists(windows_path):
-        unique_windows_df = pd.read_pickle(windows_path)
-        tprint(f"✓ Loaded unlabeled sampled windows ({site}): {len(unique_windows_df)}\n")
-    else:
-        all_labeled_df, unique_windows_df = sample_and_label_unlabeled(metadata_df)
-        unique_windows_df.to_pickle(windows_path)
-        tprint(f"✓ Saved: {windows_path}")
-        all_labeled_df.to_pickle(thresholds_path)
-        tprint(f"✓ Saved: {thresholds_path}")
-
-    return unique_windows_df
+    return _accumulate_windows(pickle_dir, window_mode, generate, sample_and_label_unlabeled)
 
 
-def run_train(source, binning_mode):
+def run_train(source, binning_mode, window_mode=WINDOWS_UNIFORM):
     """Steps 1–3: shared windows, then embeddings for one mode.
 
     Does not join labels or train the MLP. Writes that mode's cache and
-    missing-windows pickle under data/labeled or data/unlabeled/site_i.
+    missing-windows pickle under data/labelled or data/unlabelled/site_i.
+    window_mode chooses which metadata file is appended and which sample
+    counts are used. windows_to_embed.pkl is shared and only grows.
     """
     tprint("\n" + "=" * 100)
-    tprint(f"  TRAIN  source={source}  mode={binning_mode}")
+    tprint(f"  TRAIN  source={source}  mode={binning_mode}  windows={window_mode}")
     tprint("=" * 100 + "\n")
 
     if source in SITE_CHOICES:
-        unique_windows_df = _ensure_unlabeled_steps_1_and_2(source)
+        unique_windows_df = _ensure_unlabeled_steps_1_and_2(source, window_mode)
         ensure_embeddings_unlabeled(unique_windows_df, binning_mode, source)
     else:
-        unique_windows_df = _ensure_steps_1_and_2()
+        unique_windows_df = _ensure_steps_1_and_2(window_mode)
         ensure_embeddings_for_windows(unique_windows_df, binning_mode)
 
     tprint("\n" + "=" * 100)
@@ -258,11 +380,38 @@ def _prepare_threshold(head, binning_mode, threshold_days, roster_path, pickle_d
     )
 
 
-def run_classify(head, binning_mode, use_focal_loss, gamma, include_labeled=True, sites=None):
+def _classify_multi_threshold(head, binning_mode, use_focal_loss, gamma, loss_name, suffix):
+    """Join labels for every threshold, then train ONE MLP for all of them (labelled only)."""
+    embeddings, baby_ids, window_ends, labels_by_threshold = None, None, None, {}
+    for threshold_days in THRESHOLDS_DAYS:
+        emb, y, baby, window_end, _ = _prepare_threshold(
+            head, binning_mode, threshold_days, SAMPLED_WINDOWS_ALL_THRESHOLDS_PATH,
+            pickle_dir=None, write_labels=True,
+        )
+        if embeddings is None:
+            embeddings, baby_ids, window_ends = emb, baby, window_end
+        elif baby != baby_ids or window_end != window_ends:
+            # The first threshold's embeddings are reused, so every threshold must list the same windows in order.
+            raise ValueError(f"{threshold_days}d rows do not match the {THRESHOLDS_DAYS[0]}d rows")
+        labels_by_threshold[threshold_days] = y
+
+    train_and_save_results_multi_threshold(
+        embeddings,
+        labels_by_threshold,
+        baby_ids,
+        use_focal_loss=use_focal_loss,
+        gamma=gamma,
+        loss_name=loss_name,
+        output_suffix=suffix,
+    )
+
+
+def run_classify(head, binning_mode, use_focal_loss, gamma, include_labeled=True, sites=None, multi_threshold=False):
     """Steps 4–5: join Step 2 labels to cache(s), then MLP.
 
     Eval is always labeled. Train is labeled and/or unlabeled sites.
     Does not call Chronos. Concat ignores binning_mode; singular requires it.
+    multi_threshold trains one MLP for all thresholds (labelled only).
     """
     sites = list(sites or [])
     if not os.path.exists(SAMPLED_WINDOWS_ALL_THRESHOLDS_PATH):
@@ -280,46 +429,49 @@ def run_classify(head, binning_mode, use_focal_loss, gamma, include_labeled=True
     tprint("\n" + "=" * 100)
     tprint(
         f"  CLASSIFY  head={head}  mode={binning_mode or 'n/a'}  {loss_name}  "
-        f"labeled_train={include_labeled}  sites={sites or 'none'}"
+        f"labeled_train={include_labeled}  sites={sites or 'none'}  multi_threshold={multi_threshold}"
     )
     tprint("=" * 100 + "\n")
 
-    for threshold_days in THRESHOLDS_DAYS:
-        lab_emb, lab_y, lab_baby, _, _ = _prepare_threshold(
-            head, binning_mode, threshold_days, SAMPLED_WINDOWS_ALL_THRESHOLDS_PATH,
-            pickle_dir=None, write_labels=True,
-        )
-
-        un_emb, un_y, un_we, un_dt = [], [], [], []
-        for site in sites:
-            roster = unlabeled_pickle_dir(site) / 'sampled_windows_all_thresholds.pkl'
-            e, y, _b, we, dt = _prepare_threshold(
-                head, binning_mode, threshold_days, roster,
-                pickle_dir=unlabeled_pickle_dir(site), write_labels=False,
+    if multi_threshold:
+        _classify_multi_threshold(head, binning_mode, use_focal_loss, gamma, loss_name, suffix)
+    else:
+        for threshold_days in THRESHOLDS_DAYS:
+            lab_emb, lab_y, lab_baby, _, _ = _prepare_threshold(
+                head, binning_mode, threshold_days, SAMPLED_WINDOWS_ALL_THRESHOLDS_PATH,
+                pickle_dir=None, write_labels=True,
             )
-            un_emb.extend(e)
-            un_y.extend(y)
-            un_we.extend(we)
-            un_dt.extend(dt)
 
-        train_and_save_results(
-            threshold_days,
-            lab_emb,
-            lab_y,
-            baby_ids=lab_baby,
-            use_focal_loss=use_focal_loss,
-            gamma=gamma,
-            loss_name=loss_name,
-            binning_mode=binning_mode or 'seasonal',
-            output_suffix=suffix,
-            unlabeled={
-                'embeddings': un_emb,
-                'labels': un_y,
-                'window_end': un_we,
-                'death_time': un_dt,
-            } if un_emb else None,
-            include_labeled=include_labeled,
-        )
+            un_emb, un_y, un_we, un_dt = [], [], [], []
+            for site in sites:
+                roster = unlabeled_pickle_dir(site) / 'sampled_windows_all_thresholds.pkl'
+                e, y, _b, we, dt = _prepare_threshold(
+                    head, binning_mode, threshold_days, roster,
+                    pickle_dir=unlabeled_pickle_dir(site), write_labels=False,
+                )
+                un_emb.extend(e)
+                un_y.extend(y)
+                un_we.extend(we)
+                un_dt.extend(dt)
+
+            train_and_save_results(
+                threshold_days,
+                lab_emb,
+                lab_y,
+                baby_ids=lab_baby,
+                use_focal_loss=use_focal_loss,
+                gamma=gamma,
+                loss_name=loss_name,
+                binning_mode=binning_mode or 'seasonal',
+                output_suffix=suffix,
+                unlabeled={
+                    'embeddings': un_emb,
+                    'labels': un_y,
+                    'window_end': un_we,
+                    'death_time': un_dt,
+                } if un_emb else None,
+                include_labeled=include_labeled,
+            )
 
     tprint("\n" + "=" * 100)
     tprint(" " * 30 + "✓ CLASSIFY COMPLETE")
@@ -333,6 +485,10 @@ if __name__ == "__main__":
     p_train = sub.add_parser('train', help='Steps 1–3: metadata, labels, embeddings')
     p_train.add_argument('--source', required=True, choices=SOURCE_CHOICES)
     p_train.add_argument('--mode', required=True, choices=BINNING_CHOICES)
+    p_train.add_argument(
+        '--windows', choices=WINDOW_MODE_CHOICES, default=WINDOWS_UNIFORM,
+        help='uniform: window_metadata.pkl only; hitrate: also sample window_metadata_threshold.pkl',
+    )
 
     p_cls = sub.add_parser('classify', help='Steps 4–5: join labels to cache(s), MLP')
     p_cls.add_argument('--head', required=True, choices=HEAD_CHOICES)
@@ -347,11 +503,15 @@ if __name__ == "__main__":
         '--no-labeled', action='store_true',
         help='Omit labeled data from training (requires --sites; eval stays labeled)',
     )
+    p_cls.add_argument(
+        '--multi-threshold', action='store_true',
+        help='Train ONE model for all THRESHOLDS_DAYS with a one-hot threshold code as extra inputs (labelled only)',
+    )
 
     args = parser.parse_args()
 
     if args.command == 'train':
-        run_train(args.source, args.mode)
+        run_train(args.source, args.mode, args.windows)
     else:
         # Concat does not use --mode; singular must pick which cache to join.
         if args.head == HEAD_SINGULAR and args.mode is None:
@@ -360,6 +520,8 @@ if __name__ == "__main__":
         sites = args.sites or []
         if not include_labeled and not sites:
             parser.error('classify --no-labeled requires --sites')
+        if args.multi_threshold and (sites or not include_labeled):
+            parser.error('classify --multi-threshold is labelled-only (no --sites / --no-labeled)')
         run_classify(
             head=args.head,
             binning_mode=args.mode,
@@ -367,4 +529,5 @@ if __name__ == "__main__":
             gamma=args.gamma,
             include_labeled=include_labeled,
             sites=sites,
+            multi_threshold=args.multi_threshold,
         )

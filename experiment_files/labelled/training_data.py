@@ -56,7 +56,7 @@ from constants import (
 )
 from log_utils import tprint
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = (BASE_DIR / "data").resolve()
 VITALS_DIR = (DATA_DIR / "download" / "Vitals").resolve()
 

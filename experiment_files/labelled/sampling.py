@@ -12,6 +12,9 @@ The SAME sampled windows are reused for every threshold — only the labels
 change. That way we embed each window once but train classifiers for
 3-day, 7-day, 14-day, etc. without re-running Chronos.
 
+train --windows chooses which metadata file main.py passes in. This module
+samples that one file. main.py appends only windows not already stored.
+
 Outputs
 -------
 sampled_windows_all_thresholds.pkl  —  labeled rows (windows × thresholds)
@@ -30,8 +33,16 @@ from constants import (
 )
 from log_utils import tprint
 
+# Baby id is stored in mat_file. These three fields are the window's identity.
+# The labels file also distinguishes threshold_days (one row per threshold).
+WINDOW_KEY_COLUMNS = ['mat_file', 'window_start', 'window_end']
+LABEL_KEY_COLUMNS = WINDOW_KEY_COLUMNS + ['threshold_days']
 
-def sample_windows_once(metadata_df):
+
+def sample_windows_once(metadata_df,
+                        n_non_nicu=NUM_SAMPLE_WINDOWS_NON_NICU,
+                        n_nicu=NUM_SAMPLE_WINDOWS_NICU,
+                        late_bias=NICU_LATE_WINDOW_BIAS):
     """Downsample metadata windows before embedding (class-balance aware).
 
     Problem: Non-NICU babies far outnumber NICU babies, and each Non-NICU
@@ -39,9 +50,10 @@ def sample_windows_once(metadata_df):
     classifier would see mostly label-0 (non-death) examples.
 
     Strategy:
-      - Non-NICU: take NUM_SAMPLE_WINDOWS_NON_NICU per baby, evenly spaced.
-      - NICU: take NUM_SAMPLE_WINDOWS_NICU per baby, biased toward the
-        late (pre-death) half of the timeline where label-1 windows live.
+      - Non-NICU: take n_non_nicu per baby, evenly spaced.
+      - NICU: take n_nicu per baby, biased toward the late (pre-death) half
+        of the timeline where label-1 windows live.
+    Defaults are the uniform-source settings; the threshold source passes its own.
     """
     tprint("\n" + "=" * 80)
     tprint(" " * 15 + "STEP 2: SAMPLING WINDOWS (BIASED FOR BALANCE)")
@@ -59,7 +71,7 @@ def sample_windows_once(metadata_df):
     for baby_id in non_nicu_babies:
         baby_windows = metadata_df[metadata_df['baby_id'] == baby_id]
         n_available = len(baby_windows)
-        n_needed = NUM_SAMPLE_WINDOWS_NON_NICU
+        n_needed = n_non_nicu
 
         if n_available <= n_needed:
             # Baby has fewer windows than we want — take them all
@@ -73,7 +85,9 @@ def sample_windows_once(metadata_df):
         non_nicu_count += len(selected)
 
     tprint(f"  ✓ Sampled {non_nicu_count} windows from {len(non_nicu_babies)} Non-NICU babies")
-    tprint(f"    Average: {non_nicu_count / len(non_nicu_babies):.1f} windows/baby\n")
+    # Guards: a strict hit-rate source can leave one group with no babies.
+    if len(non_nicu_babies):
+        tprint(f"    Average: {non_nicu_count / len(non_nicu_babies):.1f} windows/baby\n")
 
     # ------------------------------------------------------------------
     # NICU babies — biased sampling toward late (pre-death) windows
@@ -89,7 +103,7 @@ def sample_windows_once(metadata_df):
         # Must sort so "early" = first half of timeline, "late" = second half
         baby_windows = metadata_df[metadata_df['baby_id'] == baby_id].sort_values('window_start')
         n_available = len(baby_windows)
-        n_needed = NUM_SAMPLE_WINDOWS_NICU
+        n_needed = n_nicu
 
         if n_available <= n_needed:
             # Not enough windows to subsample — keep all
@@ -103,8 +117,8 @@ def sample_windows_once(metadata_df):
             early_windows = baby_windows.iloc[:midpoint]
             late_windows = baby_windows.iloc[midpoint:]
 
-            # e.g. NICU_LATE_WINDOW_BIAS=0.7 → 70% of slots go to late half
-            n_late = int(n_needed * NICU_LATE_WINDOW_BIAS)
+            # e.g. late_bias=0.7 → 70% of slots go to late half
+            n_late = int(n_needed * late_bias)
             n_early = n_needed - n_late
             selected_windows = []
 
@@ -126,9 +140,17 @@ def sample_windows_once(metadata_df):
                 nicu_count += len(selected)
 
     tprint(f"  ✓ Sampled {nicu_count} windows from {len(nicu_babies)} NICU babies")
-    tprint(f"    Average: {nicu_count / len(nicu_babies):.1f} windows/baby")
-    tprint(f"    Early windows: {early_count} ({early_count / nicu_count * 100:.1f}%)")
-    tprint(f"    Late windows: {late_count} ({late_count / nicu_count * 100:.1f}%)\n")
+    if nicu_count:
+        tprint(f"    Average: {nicu_count / len(nicu_babies):.1f} windows/baby")
+        tprint(f"    Early windows: {early_count} ({early_count / nicu_count * 100:.1f}%)")
+        tprint(f"    Late windows: {late_count} ({late_count / nicu_count * 100:.1f}%)\n")
+
+    # A hit-rate scan can reject every baby. Return no rows instead of crashing.
+    if not all_sampled_windows:
+        tprint(f"{'=' * 80}")
+        tprint("✓ Total sampled windows: 0")
+        tprint(f"{'=' * 80}\n")
+        return metadata_df.iloc[0:0].copy()
 
     sampled_windows_df = pd.concat(all_sampled_windows, ignore_index=True)
 
@@ -136,7 +158,7 @@ def sample_windows_once(metadata_df):
     tprint(f"✓ Total sampled windows: {len(sampled_windows_df)}")
     tprint(f"  Non-NICU: {len(sampled_windows_df[sampled_windows_df['baby_type'] == 'NON_NICU'])}")
     tprint(f"  NICU: {len(sampled_windows_df[sampled_windows_df['baby_type'] == 'NICU'])}")
-    tprint(f"  Bias applied: {NICU_LATE_WINDOW_BIAS * 100:.0f}% late, {(1 - NICU_LATE_WINDOW_BIAS) * 100:.0f}% early")
+    tprint(f"  Bias applied: {late_bias * 100:.0f}% late, {(1 - late_bias) * 100:.0f}% early")
     tprint(f"{'=' * 80}\n")
 
     return sampled_windows_df
@@ -206,9 +228,47 @@ def assign_labels_for_all_thresholds(sampled_windows_df):
     return all_labeled_df, unique_windows_df
 
 
-def sample_and_label_all_thresholds(metadata_df):
-    """Convenience wrapper: run Step 2 sampling then labeling in one call."""
-    sampled_windows_df = sample_windows_once(metadata_df)
+def append_missing_rows(existing, new, key_columns):
+    """Keep every stored row. Add rows from new whose key is not already there.
+
+    Match on key_columns only. Do not match on label: an unlabeled died-file
+    label is NaN, and NaN never equals NaN, so a row match would duplicate it.
+    Do not match on the dataframe index: label copies repeat those indexes.
+    """
+    if new is None or len(new) == 0:
+        if existing is None or len(existing) == 0:
+            return pd.DataFrame() if new is None else new.reset_index(drop=True)
+        return existing.reset_index(drop=True)
+
+    # One new row per key. Rows already stored are left unchanged, not refreshed.
+    new = new.drop_duplicates(subset=key_columns, keep='first')
+    if existing is None or len(existing) == 0:
+        return new.reset_index(drop=True)
+
+    have = set(existing[key_columns].itertuples(index=False, name=None))
+    keep = [key not in have for key in new[key_columns].itertuples(index=False, name=None)]
+    added = new.loc[keep]
+    if len(added) == 0:
+        return existing.reset_index(drop=True)
+    # Keep the stored column set so an older pickle is not given new columns.
+    return pd.concat([existing, added.reindex(columns=list(existing.columns))], ignore_index=True)
+
+
+def sample_and_label_all_thresholds(metadata_df,
+                                    n_non_nicu=NUM_SAMPLE_WINDOWS_NON_NICU,
+                                    n_nicu=NUM_SAMPLE_WINDOWS_NICU,
+                                    late_bias=NICU_LATE_WINDOW_BIAS):
+    """Sample one metadata file, then label those windows for every threshold.
+
+    The caller passes the counts for this mode. main.py appends only the
+    windows that are not already in the shared output files.
+    """
+    sampled_windows_df = sample_windows_once(
+        metadata_df, n_non_nicu=n_non_nicu, n_nicu=n_nicu, late_bias=late_bias,
+    )
+    if len(sampled_windows_df) == 0:
+        tprint("✓ No windows sampled; nothing to label\n")
+        return sampled_windows_df, sampled_windows_df.copy()
     return assign_labels_for_all_thresholds(sampled_windows_df)
 
 
