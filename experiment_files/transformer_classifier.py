@@ -1,20 +1,14 @@
 #!/usr/bin/env python3
-"""One-layer transformer for all three death horizons (labelled only).
+"""Ordinal cross-attention model on Chronos patch rows (labelled only).
 
-Each Chronos scalar is its own token:
-  x_i -> Linear(1, 64) + coordinate[i] + horizon[h] -> transformer -> Linear(64, 1)
-The N collapsed scalars then go through Linear(N, 1) to one logit.
+One row is one fine-grained slice plus the seasonal row of the same 80-hour
+window. The two sequences stay separate. Run from experiment_files/:
 
-N is 1536 for seasonal and fine-grained, and 3072 for concat
-(seasonal vector stacked in front of one fine-grained slice).
+  python transformer_classifier.py
+  python transformer_classifier.py --output-dir ../results_transformerclassifier
 
-Run from experiment_files/:
-  python transformer_classifier.py --layout seasonal
-  python transformer_classifier.py --layout fine_grained
-  python transformer_classifier.py --layout concat
-
-Plots and pickles go under results_transformerclassifier/<layout>/,
-next to the results/ folder rather than inside it.
+Plots and pickles go directly under the output directory, with 3d/, 5d/, and
+7d/ subfolders. The default directory sits next to results/.
 """
 
 import argparse
@@ -24,8 +18,10 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
+from torchvision.ops import sigmoid_focal_loss
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -37,21 +33,13 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedGroupKFold
 from torch.utils.data import DataLoader, Dataset
 
-from constants import (
-    BINNING_FINE_GRAINED,
-    BINNING_SEASONAL,
-    LABELED_DIR,
-    RESULTS_DIR,
-    THRESHOLDS_DAYS,
-)
+from constants import DOWNLOAD_DIR, LABELED_DIR, RESULTS_DIR, THRESHOLDS_DAYS
 from log_utils import tprint
 from train_classifier import (
     UniformClassBatchSampler,
-    _batch_loss,
     _compute_pr_curve,
     _compute_roc_curve,
     _confusion_matrix_counts,
-    _focal_alpha,
     _plot_pr_curve,
     _plot_roc_curve,
     _predictions_from_probs,
@@ -64,96 +52,167 @@ from train_classifier import (
     _save_fold_probabilities,
     _save_interval_loss_curve,
     _save_loss_curve,
-    _stack_emb,
 )
 
-# One process trains one layout. Batch size stays small because every token
-# attends to every other token. Epochs and folds are set here, not in the MLP.
+# Training batch stays 32. Eval has no backward graph, so it can take a wider batch.
 BATCH_SIZE = 32
-D_MODEL = 64
+INFER_BATCH_SIZE = 128
+N_PATCHES = 60
+D_MODEL = 1536
 N_HEADS = 4
-FFN_DIM = 512
+FFN_DIM = 4 * D_MODEL
+MLP_HIDDEN = 1024
 EPOCHS = 100
 LR = 0.0006
 K = 5
 DECISION_THRESHOLD = 0.5
-# Same focal settings as the MLP: positives get alpha, negatives get 1 - alpha.
-GAMMA = 2.0
-
-EXPECTED_WIDTH = {
-    'seasonal': 1536,
-    'fine_grained': 1536,
-    'concat': 3072,
-}
-LAYOUT_SUFFIX = {
-    'seasonal': '',
-    'fine_grained': '_fine_grained',
-    'concat': '_concat',
-}
+# Same focal settings as the MLP: positives get 0.95, negatives get 0.05, gamma 2.
+FOCAL_ALPHA = 0.95
+FOCAL_GAMMA = 2.0
+LOSS_NAME = f'Focal (alpha={FOCAL_ALPHA}, gamma={FOCAL_GAMMA})'
 METRIC_NAMES = (
     'accuracy', 'precision', 'recall', 'f1', 'auc', 'average_precision', 'prevalence',
 )
+# clean_data.sh deletes data/download at the end of the Condor job, so the
+# staging arrays are moved here and not left under data/labelled.
+PATCH_DIR = DOWNLOAD_DIR / 'patch_embeddings'
 
 
-class HorizonTransformer(nn.Module):
-    """Scalar tokens, one pre-norm block, then a classifier on the collapsed vector."""
+def _ffn():
+    """One token-wise feed-forward. Each call builds its own weights."""
+    return nn.Sequential(
+        nn.Linear(D_MODEL, FFN_DIM),
+        nn.GELU(),
+        nn.Linear(FFN_DIM, D_MODEL),
+    )
 
-    def __init__(self, n_tokens):
+
+class PatchOrdinalTransformer(nn.Module):
+    """Fine-grained queries attend to seasonal patches, then one ordinal score."""
+
+    def __init__(self):
         super().__init__()
-        self.n_tokens = n_tokens
-        # Shared across positions. One scalar in, one token of width D_MODEL out.
-        self.scalar_lift = nn.Linear(1, D_MODEL)
-        self.coordinate = nn.Embedding(n_tokens, D_MODEL)
-        self.horizon = nn.Embedding(len(THRESHOLDS_DAYS), D_MODEL)
-        self.norm1 = nn.LayerNorm(D_MODEL)
-        self.attn = nn.MultiheadAttention(
+        # One table for both sequences. Slot i gets the same vector on each side.
+        self.position = nn.Parameter(torch.empty(N_PATCHES, D_MODEL))
+        nn.init.normal_(self.position, std=0.02)
+        self.ln_f = nn.LayerNorm(D_MODEL)
+        self.ln_s = nn.LayerNorm(D_MODEL)
+        self.cross_attn = nn.MultiheadAttention(
             embed_dim=D_MODEL, num_heads=N_HEADS, dropout=0.0, batch_first=True,
         )
-        self.norm2 = nn.LayerNorm(D_MODEL)
-        self.ffn = nn.Sequential(
-            nn.Linear(D_MODEL, FFN_DIM),
-            nn.GELU(),
-            nn.Linear(FFN_DIM, D_MODEL),
+        self.ln_ff1 = nn.LayerNorm(D_MODEL)
+        self.ff1 = _ffn()
+        self.ln_self = nn.LayerNorm(D_MODEL)
+        self.self_attn = nn.MultiheadAttention(
+            embed_dim=D_MODEL, num_heads=N_HEADS, dropout=0.0, batch_first=True,
         )
-        # Shared D_MODEL -> 1 at every position. This writes the N numbers the head reads.
-        self.token_to_scalar = nn.Linear(D_MODEL, 1)
-        # One weight per contextualized coordinate, then a bias. No hidden layer.
-        self.classifier = nn.Linear(n_tokens, 1)
+        self.ln_ff2 = nn.LayerNorm(D_MODEL)
+        self.ff2 = _ffn()
+        self.mlp = nn.Sequential(
+            nn.Linear(D_MODEL, MLP_HIDDEN),
+            nn.ReLU(),
+            nn.Linear(MLP_HIDDEN, MLP_HIDDEN),
+            nn.ReLU(),
+            nn.Linear(MLP_HIDDEN, MLP_HIDDEN // 2),
+            nn.ReLU(),
+            nn.Linear(MLP_HIDDEN // 2, 1),
+        )
+        # Free scalars. softplus below forces c3 > c5 > c7.
+        self.a7 = nn.Parameter(torch.zeros(()))
+        self.a5 = nn.Parameter(torch.zeros(()))
+        self.a3 = nn.Parameter(torch.zeros(()))
 
-    def forward(self, x, horizon):
-        """x is (batch, N) unit-normed. horizon is (batch,) with 0=3d, 1=5d, 2=7d."""
-        tokens = self.scalar_lift(x.unsqueeze(-1))
-        positions = torch.arange(self.n_tokens, device=x.device)
-        tokens = tokens + self.coordinate(positions)
-        tokens = tokens + self.horizon(horizon).unsqueeze(1)
+    def cutpoints(self):
+        """Ordered cutpoints. A larger score means death is sooner."""
+        c7 = self.a7
+        c5 = c7 + nn.functional.softplus(self.a5)
+        c3 = c5 + nn.functional.softplus(self.a3)
+        return c3, c5, c7
 
-        # Pre-norm residuals. need_weights=False skips the N x N weight matrix copy.
-        normed = self.norm1(tokens)
-        tokens = tokens + self.attn(normed, normed, normed, need_weights=False)[0]
-        tokens = tokens + self.ffn(self.norm2(tokens))
+    def forward(self, fine, seasonal):
+        """fine and seasonal are (batch, 60, 1536). Returns the score eta, (batch,)."""
+        # Added before LayerNorm so the residual stream, not only the attention
+        # input, carries the slot index. The same table marks both sequences.
+        fine = fine + self.position
+        seasonal = seasonal + self.position
 
-        scalars = self.token_to_scalar(tokens).squeeze(-1)
-        return self.classifier(scalars).squeeze(-1)
+        query = self.ln_f(fine)
+        key = self.ln_s(seasonal)
+        attended = self.cross_attn(query, key, key, need_weights=False)[0]
+        hidden = fine + attended
+        hidden = hidden + self.ff1(self.ln_ff1(hidden))
+        normed = self.ln_self(hidden)
+        hidden = hidden + self.self_attn(normed, normed, normed, need_weights=False)[0]
+        hidden = hidden + self.ff2(self.ln_ff2(hidden))
+        pooled = hidden.mean(dim=1)
+        return self.mlp(pooled).squeeze(-1)
 
 
-class HorizonRows(Dataset):
-    """One item is a unit vector, its horizon index, and its 0/1 label."""
+def link_probabilities(eta, c3, c5, c7):
+    """Threshold probabilities (batch, 3) and class probabilities (batch, 4).
 
-    def __init__(self, vectors, horizons, labels):
-        self.vectors = torch.tensor(np.asarray(vectors), dtype=torch.float32)
-        self.horizons = torch.tensor(np.asarray(horizons), dtype=torch.long)
-        self.labels = torch.tensor(np.asarray(labels), dtype=torch.float32)
+    Columns of the threshold tensor are 3, 5, and 7 days. Class columns are
+    Y = 0, 1, 2, 3. Each class probability is the gap between adjacent cuts,
+    so the four gaps sum to 1 and the cuts keep P(y3=1) <= P(y5=1) <= P(y7=1).
+    """
+    died_3 = torch.sigmoid(eta - c3)
+    died_5 = torch.sigmoid(eta - c5)
+    died_7 = torch.sigmoid(eta - c7)
+    thresholds = torch.stack((died_3, died_5, died_7), dim=1)
+    classes = torch.stack((
+        1.0 - died_7,
+        died_7 - died_5,
+        died_5 - died_3,
+        died_3,
+    ), dim=1)
+    return thresholds, classes
+
+
+def focal_bce(eta, cutpoints, bits):
+    """Mean focal loss on the three threshold bits. Focal multiplies each bit's BCE.
+
+    The logit for a threshold is eta minus that threshold's cutpoint. alpha and
+    gamma match the MLP, so an easy bit is down-weighted and a hard bit stays
+    close to ordinary BCE.
+    """
+    c3, c5, c7 = cutpoints
+    logits = torch.stack((eta - c3, eta - c5, eta - c7), dim=1)
+    return sigmoid_focal_loss(
+        logits, bits.float(), alpha=FOCAL_ALPHA, gamma=FOCAL_GAMMA, reduction='mean',
+    )
+
+
+class PatchRows(Dataset):
+    """One item is one fine-grained row, its seasonal row, and three labels.
+
+    The memmaps stay on disk. Only the two rows for this index are cast to float32.
+    """
+
+    def __init__(self, fine, seasonal, fg_rows, seasonal_rows, labels, row_ids):
+        self.fine = fine
+        self.seasonal = seasonal
+        self.fg_rows = fg_rows
+        self.seasonal_rows = seasonal_rows
+        self.labels = labels
+        self.row_ids = np.asarray(row_ids, dtype=np.int64)
 
     def __len__(self):
-        return len(self.labels)
+        return len(self.row_ids)
 
     def __getitem__(self, idx):
-        return self.vectors[idx], self.horizons[idx], self.labels[idx]
+        row = int(self.row_ids[idx])
+        fine = np.array(self.fine[int(self.fg_rows[row])], dtype=np.float32, copy=True)
+        seasonal = np.array(self.seasonal[int(self.seasonal_rows[row])], dtype=np.float32, copy=True)
+        return (
+            torch.from_numpy(fine),
+            torch.from_numpy(seasonal),
+            torch.from_numpy(self.labels[row].copy()),
+        )
 
 
 def assert_nested(labels):
     """Positive at 3 days must stay positive at 5 and at 7."""
-    if np.any(np.diff(labels, axis=1) < 0):
+    if np.any(np.diff(np.asarray(labels), axis=1) < 0):
         raise ValueError(
             'Labels must be nested: positive at one threshold implies positive at every longer one.'
         )
@@ -165,64 +224,130 @@ def split_by_baby(features, strata, baby_ids, n_splits=K):
     return list(splitter.split(features, strata, groups=baby_ids))
 
 
-def expand_fold(idx):
-    """Repeat row indexes once per horizon, after the baby split.
-
-    Block 0 is horizon 3d, then 5d, then 7d. Order inside a block matches idx,
-    so a row's three copies stay in the fold that idx came from.
-    """
-    idx = np.asarray(idx)
-    rows = np.concatenate([idx, idx, idx])
-    horizons = np.repeat(np.arange(len(THRESHOLDS_DAYS)), len(idx))
-    return rows, horizons
-
-
-def _roster_path():
-    return LABELED_DIR / 'sampled_windows_all_thresholds.pkl'
+def _open_memmap(path):
+    """Read-only patch matrix. Row shape is (60, 1536) float16."""
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    array = np.load(path, mmap_mode='r')
+    if array.dtype != np.float16 or array.shape[1:] != (N_PATCHES, D_MODEL):
+        raise ValueError(
+            f'{path} is {array.dtype} {array.shape}, expected float16 (*, {N_PATCHES}, {D_MODEL}).'
+        )
+    return array
 
 
-def load_labelled(layout):
-    """Join the labelled roster to one layout. Embeddings come from the first threshold."""
-    from labelled.training_data import (
-        prepare_concat_training_data_for_threshold,
-        prepare_training_data_for_threshold,
-    )
+def _load_index(path):
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with path.open('rb') as handle:
+        index = pickle.load(handle)
+    if not isinstance(index, dict):
+        raise ValueError(f'{path} is not a key-to-row dict.')
+    return index
 
-    roster = _roster_path()
-    if not roster.is_file():
-        raise FileNotFoundError(roster)
 
-    embeddings = baby_ids = window_ends = None
-    labels = {}
-    for threshold_days in THRESHOLDS_DAYS:
-        if layout == 'concat':
-            emb, y, baby, window_end, _death = prepare_concat_training_data_for_threshold(
-                threshold_days, roster, pickle_dir=None, write_labels=True,
-            )
+def _labels_by_window(roster):
+    """(mat_file, window_start, window_end) -> {threshold day: 0/1 or None}."""
+    grouped = {}
+    for row in roster.itertuples(index=False):
+        key = (row.mat_file, int(row.window_start), int(row.window_end))
+        slot = grouped.setdefault(key, {})
+        day = int(row.threshold_days)
+        value = None if pd.isna(row.label) else int(row.label)
+        if day in slot and slot[day] != value:
+            slot[day] = None
         else:
-            mode = BINNING_SEASONAL if layout == 'seasonal' else BINNING_FINE_GRAINED
-            emb, y, baby, window_end, _death = prepare_training_data_for_threshold(
-                threshold_days, roster, mode, pickle_dir=None, write_labels=True,
-            )
-        if embeddings is None:
-            embeddings, baby_ids, window_ends = emb, baby, window_end
-        elif baby != baby_ids or window_end != window_ends:
-            raise ValueError(f'{threshold_days}d rows do not match the {THRESHOLDS_DAYS[0]}d rows')
-        labels[threshold_days] = y
+            slot.setdefault(day, value)
+    return grouped
 
-    if not embeddings:
-        tprint('No embeddings to train on.')
+
+def _window_bits(slot):
+    """Three labels in THRESHOLDS_DAYS order, or None when the window cannot train."""
+    bits = []
+    for day in THRESHOLDS_DAYS:
+        value = slot.get(day)
+        if value not in (0, 1):
+            return None
+        bits.append(value)
+    bits = np.asarray([bits], dtype=np.int64)
+    try:
+        assert_nested(bits)
+    except ValueError:
+        return None
+    return bits[0]
+
+
+def load_patch_rows():
+    """Join the roster to patch-row numbers. One emitted row per fine-grained slice.
+
+    Several fine-grained slices of one 80-hour window share that window's seasonal
+    row number. The seasonal embedding is not copied into each slice.
+    """
+    from labelled.training_data import create_window_key, index_fg_keys_by_80h
+
+    roster_path = LABELED_DIR / 'sampled_windows_all_thresholds.pkl'
+    if not roster_path.is_file():
+        raise FileNotFoundError(roster_path)
+
+    fine = _open_memmap(PATCH_DIR / 'fine_grained.npy')
+    seasonal = _open_memmap(PATCH_DIR / 'seasonal.npy')
+    fine_index = _load_index(PATCH_DIR / 'fine_grained_index.pkl')
+    seasonal_index = _load_index(PATCH_DIR / 'seasonal_index.pkl')
+    fg_by_window = index_fg_keys_by_80h(fine_index)
+    grouped = _labels_by_window(pd.read_pickle(roster_path))
+
+    fg_rows = []
+    seasonal_rows = []
+    labels = []
+    baby_ids = []
+    skipped = {'seasonal': 0, 'fine': 0, 'labels': 0}
+    for (mat_file, window_start, window_end), slot in grouped.items():
+        seasonal_key = create_window_key(mat_file, window_start, window_end)
+        seasonal_row = seasonal_index.get(seasonal_key)
+        if seasonal_row is None:
+            skipped['seasonal'] += 1
+            continue
+        fg_keys = fg_by_window.get(seasonal_key, [])
+        if not fg_keys:
+            skipped['fine'] += 1
+            continue
+        bits = _window_bits(slot)
+        if bits is None:
+            skipped['labels'] += 1
+            continue
+        seasonal_row = int(seasonal_row)
+        if not 0 <= seasonal_row < len(seasonal):
+            raise IndexError(f'{seasonal_key} row {seasonal_row} is outside seasonal.npy')
+        baby_id = seasonal_key.rsplit('_', 2)[0]
+        for fg_key in sorted(fg_keys):
+            fg_row = int(fine_index[fg_key])
+            if not 0 <= fg_row < len(fine):
+                raise IndexError(f'{fg_key} row {fg_row} is outside fine_grained.npy')
+            fg_rows.append(fg_row)
+            seasonal_rows.append(seasonal_row)
+            labels.append(bits)
+            baby_ids.append(baby_id)
+
+    tprint(
+        'Skipped windows: '
+        f"no seasonal {skipped['seasonal']}, "
+        f"no fine-grained {skipped['fine']}, "
+        f"missing or non-nested labels {skipped['labels']}"
+    )
+    if not fg_rows:
+        tprint('No patch rows to train on.')
         return None
 
-    vectors = _stack_emb(embeddings)
-    expected = EXPECTED_WIDTH[layout]
-    if vectors.shape[1] != expected:
-        raise ValueError(f'{layout} width {vectors.shape[1]} != {expected}')
-    label_matrix = np.stack(
-        [np.asarray(labels[t], dtype=int) for t in THRESHOLDS_DAYS], axis=1,
-    )
+    label_matrix = np.stack(labels).astype(np.int64)
     assert_nested(label_matrix)
-    return vectors, label_matrix, np.asarray(baby_ids)
+    return {
+        'fine': fine,
+        'seasonal': seasonal,
+        'fg_rows': np.asarray(fg_rows, dtype=np.int64),
+        'seasonal_rows': np.asarray(seasonal_rows, dtype=np.int64),
+        'labels': label_matrix,
+        'baby_ids': np.asarray(baby_ids),
+    }
 
 
 def _metrics(labels, probs):
@@ -243,42 +368,55 @@ def _metrics(labels, probs):
 
 
 def _cuda_autocast(device):
-    """bfloat16 forward on CUDA. Weights stay float32.
-
-    need_weights=False already calls scaled_dot_product_attention. In float32
-    that misses the fused kernel and stores the full N x N score matrix.
-    """
+    """bfloat16 matmul on CUDA. Weights stay float32."""
     return torch.autocast(
         device_type='cuda', dtype=torch.bfloat16, enabled=(device == 'cuda'),
     )
 
 
-def _run_epoch(model, loader, device, optimizer=None, interval_losses=None, alpha=None, gamma=None):
-    """Train when an optimizer is passed. Loss is the MLP's mean focal loss.
+def _move_batch(fine, seasonal, bits, device):
+    non_blocking = device == 'cuda'
+    return (
+        fine.to(device, non_blocking=non_blocking),
+        seasonal.to(device, non_blocking=non_blocking),
+        bits.to(device, non_blocking=non_blocking),
+    )
 
-    alpha and gamma are the same values the MLP passes to sigmoid_focal_loss.
-    During training, interval_losses records the mean loss of every 5 batches.
+
+def _class_prediction(eta, cutpoints):
+    """Ordinal class from the cumulative gaps. Not part of the training loss."""
+    _thresholds, classes = link_probabilities(eta, *cutpoints)
+    return classes.argmax(dim=1)
+
+
+def _run_epoch(model, loader, device, optimizer=None, interval_losses=None):
+    """Train when an optimizer is passed. Returns mean focal loss and class accuracy.
+
+    Accuracy is computed on this pass. A second walk would reread every memmap row.
     """
     training = optimizer is not None
     model.train(training)
     total = 0.0
+    correct = 0
     count = 0
     interval_loss = 0.0
-    with torch.set_grad_enabled(training):
-        for batch_idx, (vectors, horizons, labels) in enumerate(loader, start=1):
-            vectors = vectors.to(device)
-            horizons = horizons.to(device)
-            labels = labels.to(device)
-            # Forward and loss in bfloat16. Backward stays outside so Adam sees float32 grads.
+    context = torch.enable_grad() if training else torch.inference_mode()
+    with context:
+        for batch_idx, (fine, seasonal, bits) in enumerate(loader, start=1):
+            fine, seasonal, bits = _move_batch(fine, seasonal, bits, device)
             with _cuda_autocast(device):
-                logits = model(vectors, horizons)
-                loss = _batch_loss(logits, labels, True, alpha, gamma)
+                eta = model(fine, seasonal)
+                loss = focal_bce(eta, model.cutpoints(), bits)
+            with torch.no_grad():
+                predicted = _class_prediction(eta.detach(), model.cutpoints())
             if training:
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
-            total += loss.item() * labels.size(0)
-            count += labels.size(0)
+            batch_n = bits.size(0)
+            total += loss.item() * batch_n
+            correct += (predicted == bits.sum(dim=1)).sum().item()
+            count += batch_n
             if training and interval_losses is not None:
                 interval_loss += loss.item()
                 if batch_idx % 5 == 0:
@@ -287,31 +425,11 @@ def _run_epoch(model, loader, device, optimizer=None, interval_losses=None, alph
     remaining = len(loader) % 5
     if training and interval_losses is not None and remaining > 0:
         interval_losses.append(interval_loss / remaining)
-    return total / max(count, 1)
-
-
-def _accuracy(model, loader, device):
-    """Fraction of rows with probability >= 0.5. One pass over the loader."""
-    model.eval()
-    correct = 0
-    count = 0
-    with torch.no_grad():
-        for vectors, horizons, labels in loader:
-            with _cuda_autocast(device):
-                logits = model(vectors.to(device), horizons.to(device))
-                preds = (torch.sigmoid(logits) >= DECISION_THRESHOLD).float()
-            labels = labels.to(device)
-            correct += (preds == labels).sum().item()
-            count += labels.size(0)
-    return correct / max(count, 1)
+    return total / max(count, 1), correct / max(count, 1)
 
 
 def _save_accuracy_curve(train_accs, val_accs, val_epochs, path):
-    """Per-fold train (every epoch) and val (every 5 epochs) accuracy PNG.
-
-    Same axes as fold_{n}_loss.png. Accuracy is the shared model at probability 0.5,
-    pooled across the three horizons, which is what the epoch loop already records.
-    """
+    """Per-fold train (every epoch) and val (every 5 epochs) class-accuracy PNG."""
     train_epochs = np.arange(1, len(train_accs) + 1)
     plt.figure(figsize=(8, 5))
     plt.plot(train_epochs, train_accs, label='Train (every epoch)')
@@ -326,39 +444,43 @@ def _save_accuracy_curve(train_accs, val_accs, val_epochs, path):
     plt.close()
 
 
-def _predict(model, vectors, horizons, device):
-    """Sigmoid probabilities for one horizon block, in row order."""
+def _predict_thresholds(model, dataset, device):
+    """One forward per batch. Returns (n, 3) probabilities for 3, 5, and 7 days."""
     model.eval()
     loader = DataLoader(
-        HorizonRows(vectors, horizons, np.zeros(len(horizons))),
-        batch_size=BATCH_SIZE,
+        dataset,
+        batch_size=INFER_BATCH_SIZE,
+        pin_memory=(device == 'cuda'),
     )
-    probs = []
-    with torch.no_grad():
-        for batch_x, batch_h, _labels in loader:
+    chunks = []
+    with torch.inference_mode():
+        for fine, seasonal, _bits in loader:
+            fine, seasonal, _bits = _move_batch(fine, seasonal, _bits, device)
             with _cuda_autocast(device):
-                logits = model(batch_x.to(device), batch_h.to(device))
-                # numpy has no bfloat16, so the probability is stored as float32.
-                probs.append(torch.sigmoid(logits).float().cpu().numpy())
-    return np.concatenate(probs) if probs else np.array([])
+                _thresholds, _classes = link_probabilities(model(fine, seasonal), *model.cutpoints())
+            # NumPy cannot store bfloat16.
+            chunks.append(_thresholds.float().cpu())
+    if not chunks:
+        return np.zeros((0, len(THRESHOLDS_DAYS)), dtype=np.float32)
+    return torch.cat(chunks).numpy()
 
 
-def train_layout(layout, output_root):
-    """Three baby-grouped folds. One module per fold sees every horizon.
+def _subset(loaded, row_ids):
+    return PatchRows(
+        loaded['fine'], loaded['seasonal'], loaded['fg_rows'], loaded['seasonal_rows'],
+        loaded['labels'], row_ids,
+    )
 
-    Plots and pickles go under output_root/layout, with one subfolder per horizon.
-    Loss and accuracy curves are shared, because one model scores every horizon.
-    """
-    loaded = load_labelled(layout)
+
+def train(output_dir):
+    """Five baby-grouped folds. One module per fold scores every threshold."""
+    loaded = load_patch_rows()
     if loaded is None:
         return
-    vectors, labels, baby_ids = loaded
-    pooled_rate = float(labels.mean())
-    positive_ratio = min(2.0 * pooled_rate, 1.0)
-    # Fixed 0.95, computed once on the full label table, as in the multi-threshold MLP.
-    alpha = _focal_alpha(labels)
-    loss_name = f'Focal Loss (γ={GAMMA})'
-    output_dir = Path(output_root) / layout
+    labels = loaded['labels']
+    baby_ids = loaded['baby_ids']
+    y_class = labels.sum(axis=1)
+    output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     horizon_dirs = {}
     for threshold_days in THRESHOLDS_DAYS:
@@ -367,20 +489,15 @@ def train_layout(layout, output_root):
         horizon_dirs[threshold_days] = horizon_dir
 
     tprint(f"\n{'=' * 80}")
-    tprint(f'Thresholds: {list(THRESHOLDS_DAYS)} days, one shared model ({loss_name}, alpha={alpha:.3f})')
-    tprint(f'Layout: {layout} | tokens: {vectors.shape[1]}')
+    tprint(f'Thresholds: {list(THRESHOLDS_DAYS)} days, one shared model ({LOSS_NAME})')
+    tprint(f'Patches: {N_PATCHES} x {D_MODEL}')
     tprint('=' * 80)
-    tprint(
-        f'Train batch positive ratio: {positive_ratio:.4f} '
-        f'(2 × pooled labeled rate {pooled_rate:.4f})'
-    )
-    for j, threshold_days in enumerate(THRESHOLDS_DAYS):
-        column = labels[:, j]
+    for column, threshold_days in enumerate(THRESHOLDS_DAYS):
+        values = labels[:, column]
         tprint(
-            f'  {threshold_days}d horizon {j}: pos rate {column.mean():.3f} '
-            f'({int(column.sum())} positives)'
+            f'  {threshold_days}d: pos rate {values.mean():.3f} ({int(values.sum())} positives)'
         )
-    tprint(f'Rows: {len(vectors)} | Babies: {len(set(baby_ids.tolist()))} | Folds: {K}')
+    tprint(f'Rows: {len(labels)} | Babies: {len(set(baby_ids.tolist()))} | Folds: {K}')
     tprint(f'Curves: {output_dir}')
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     # "high" enables TF32 for the Linear GEMMs. The default "highest" forces full float32.
@@ -390,43 +507,43 @@ def train_layout(layout, output_root):
     tprint('=' * 80)
 
     per_horizon = {
-        t: {'fold_metrics': [], 'fold_curve_data': [], 'y_true': [], 'y_probs': []}
-        for t in THRESHOLDS_DAYS
+        threshold_days: {'fold_metrics': [], 'fold_curve_data': [], 'y_true': [], 'y_probs': []}
+        for threshold_days in THRESHOLDS_DAYS
     }
-    folds = split_by_baby(vectors, labels.sum(axis=1), baby_ids)
+    folds = split_by_baby(np.zeros((len(labels), 1)), y_class, baby_ids)
+    pin = device == 'cuda'
 
     for fold, (train_idx, val_idx) in enumerate(folds, start=1):
+        train_positive = y_class[train_idx] > 0
+        positive_rate = float(train_positive.mean()) if len(train_idx) else 0.0
+        positive_ratio = min(2.0 * positive_rate, 1.0)
         tprint(
-            f'Fold {fold}/{K}: {len(train_idx)} train windows, {len(val_idx)} val windows, '
-            f'{EPOCHS} epochs'
+            f'Fold {fold}/{K}: {len(train_idx)} train rows, {len(val_idx)} val rows, '
+            f'{EPOCHS} epochs | positive ratio {positive_ratio:.4f} '
+            f'(2 x train rate {positive_rate:.4f})'
         )
-        train_rows, train_h = expand_fold(train_idx)
-        val_rows, val_h = expand_fold(val_idx)
-        train_y = labels[train_rows, train_h]
-        model = HorizonTransformer(vectors.shape[1]).to(device)
+        model = PatchOrdinalTransformer().to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=LR)
         train_loader = DataLoader(
-            HorizonRows(vectors[train_rows], train_h, train_y),
-            batch_sampler=UniformClassBatchSampler(train_y, BATCH_SIZE, positive_ratio),
+            _subset(loaded, train_idx),
+            batch_sampler=UniformClassBatchSampler(
+                train_positive.astype(np.int64), BATCH_SIZE, positive_ratio,
+            ),
+            pin_memory=pin,
         )
-        val_loader = DataLoader(
-            HorizonRows(vectors[val_rows], val_h, labels[val_rows, val_h]),
-            batch_size=BATCH_SIZE,
-        )
+        val_rows = _subset(loaded, val_idx)
+        val_loader = DataLoader(val_rows, batch_size=INFER_BATCH_SIZE, pin_memory=pin)
         train_losses, train_accs, interval_losses = [], [], []
         val_losses, val_accs, val_epochs = [], [], []
         for epoch in range(1, EPOCHS + 1):
-            # Printed before the pass so a long epoch is visible before it finishes.
             tprint(f'  fold {fold} epoch {epoch}/{EPOCHS}')
-            train_loss = _run_epoch(
-                model, train_loader, device, optimizer, interval_losses, alpha, GAMMA,
+            train_loss, train_acc = _run_epoch(
+                model, train_loader, device, optimizer, interval_losses,
             )
-            train_acc = _accuracy(model, train_loader, device)
             train_losses.append(train_loss)
             train_accs.append(train_acc)
             if epoch % 5 == 0:
-                val_loss = _run_epoch(model, val_loader, device, alpha=alpha, gamma=GAMMA)
-                val_acc = _accuracy(model, val_loader, device)
+                val_loss, val_acc = _run_epoch(model, val_loader, device)
                 val_losses.append(val_loss)
                 val_accs.append(val_acc)
                 val_epochs.append(epoch)
@@ -454,14 +571,11 @@ def train_layout(layout, output_root):
         _save_interval_loss_curve(interval_losses, f'{prefix}_interval_loss.png')
         tprint(f'  saved {prefix}_loss.png and {prefix}_accuracy.png')
 
-        # Blocks are horizon 0, then 1, then 2, each in val_idx order.
-        horizon_probs = []
-        n_val = len(val_idx)
-        for j, threshold_days in enumerate(THRESHOLDS_DAYS):
-            sl = slice(j * n_val, (j + 1) * n_val)
-            probs = _predict(model, vectors[val_rows[sl]], val_h[sl], device)
-            labels_t = labels[val_idx, j]
-            horizon_probs.append(probs)
+        # One pass reads both sequences and returns every threshold probability.
+        threshold_probs = _predict_thresholds(model, val_rows, device)
+        for column, threshold_days in enumerate(THRESHOLDS_DAYS):
+            probs = threshold_probs[:, column]
+            labels_t = labels[val_idx, column]
             scores = _metrics(labels_t, probs)
             pr_curve = _compute_pr_curve(labels_t, probs)
             roc_curve_data = _compute_roc_curve(labels_t, probs)
@@ -487,9 +601,9 @@ def train_layout(layout, output_root):
                 f"AP={scores['average_precision']:.3f} | AUC={scores['auc']:.3f} "
                 f"(baseline AP={scores['prevalence']:.3f}) | mean prob={float(probs.mean()):.3f}"
             )
-        crossed = float(np.mean(horizon_probs[0] > horizon_probs[-1]))
+        crossed = float(np.mean(threshold_probs[:, 0] > threshold_probs[:, -1]))
         tprint(
-            f'  val windows with risk({THRESHOLDS_DAYS[0]}d) > risk({THRESHOLDS_DAYS[-1]}d): '
+            f'  val rows with P({THRESHOLDS_DAYS[0]}d) > P({THRESHOLDS_DAYS[-1]}d): '
             f'{crossed:.1%}'
         )
         del model, train_loader, val_loader, optimizer
@@ -505,7 +619,6 @@ def train_layout(layout, output_root):
     tprint(f'Saved cumulative acc (train):  {shared_paths_acc["train_path"]}')
     tprint(f'Saved cumulative acc (val):    {shared_paths_acc["val_path"]}')
 
-    suffix = LAYOUT_SUFFIX[layout]
     for threshold_days in THRESHOLDS_DAYS:
         bundle = per_horizon[threshold_days]
         fold_metrics = bundle['fold_metrics']
@@ -530,7 +643,7 @@ def train_layout(layout, output_root):
         cumulative_curves['confusion_matrix'] = _save_cumulative_confusion_matrix(
             y_folds, p_folds, horizon_dir, cumulative_curves['pr']['threshold'],
         )
-        path = output_dir / f'results_{threshold_days}d_focal{suffix}_transformer.pkl'
+        path = output_dir / f'results_{threshold_days}d_focal_transformer.pkl'
         with path.open('wb') as handle:
             pickle.dump(
                 {
@@ -541,10 +654,9 @@ def train_layout(layout, output_root):
                     'cumulative_curves': cumulative_curves,
                     'fold_probabilities': fold_probabilities,
                     'curve_output_dir': horizon_dir,
-                    'loss_type': loss_name,
-                    'gamma': GAMMA,
-                    'layout': layout,
-                    'n_tokens': int(vectors.shape[1]),
+                    'loss_type': LOSS_NAME,
+                    'alpha': FOCAL_ALPHA,
+                    'gamma': FOCAL_GAMMA,
                     'thresholds': list(THRESHOLDS_DAYS),
                 },
                 handle,
@@ -561,15 +673,14 @@ def train_layout(layout, output_root):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='One-layer multi-horizon transformer')
-    parser.add_argument('--layout', required=True, choices=tuple(EXPECTED_WIDTH))
+    parser = argparse.ArgumentParser(description='Ordinal cross-attention transformer')
     parser.add_argument(
         '--output-dir',
         default=str(RESULTS_DIR.parent / 'results_transformerclassifier'),
-        help='Parent folder for pickles and plots. The layout name is appended.',
+        help='Folder for pickles and plots. Horizon subfolders are created inside it.',
     )
     args = parser.parse_args()
-    train_layout(args.layout, args.output_dir)
+    train(args.output_dir)
 
 
 if __name__ == '__main__':

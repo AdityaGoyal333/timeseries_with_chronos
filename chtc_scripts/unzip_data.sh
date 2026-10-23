@@ -25,3 +25,11 @@ fi
 if [ -f "death_gap_results_updated.parquet" ]; then
     mv death_gap_results_updated.parquet timeseries_with_chronos/data/download/death_gap_results_updated.parquet
 fi
+
+# Patch arrays arrive uncompressed from staging. clean_data.sh removes this directory.
+mkdir -p timeseries_with_chronos/data/download/patch_embeddings
+for patch_file in seasonal.npy seasonal_index.pkl fine_grained.npy fine_grained_index.pkl; do
+    if [ -f "$patch_file" ]; then
+        mv "$patch_file" "timeseries_with_chronos/data/download/patch_embeddings/$patch_file"
+    fi
+done
