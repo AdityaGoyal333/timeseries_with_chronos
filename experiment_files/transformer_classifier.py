@@ -12,6 +12,7 @@ Plots and pickles go directly under the output directory, with 3d/, 5d/, and
 """
 
 import argparse
+import math
 import os
 import pickle
 from pathlib import Path
@@ -31,12 +32,12 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 from sklearn.model_selection import StratifiedGroupKFold
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 from constants import DOWNLOAD_DIR, LABELED_DIR, RESULTS_DIR, THRESHOLDS_DAYS
 from log_utils import tprint
 from train_classifier import (
-    UniformClassBatchSampler,
+    _output_bias_from_prevalence,
     _compute_pr_curve,
     _compute_roc_curve,
     _confusion_matrix_counts,
@@ -63,7 +64,7 @@ N_HEADS = 4
 FFN_DIM = 4 * D_MODEL
 MLP_HIDDEN = 1024
 EPOCHS = 100
-LR = 0.0006
+LR = 0.0001
 K = 5
 DECISION_THRESHOLD = 0.5
 # Same focal settings as the MLP: positives get 0.95, negatives get 0.05, gamma 2.
@@ -90,7 +91,14 @@ def _ffn():
 class PatchOrdinalTransformer(nn.Module):
     """Fine-grained queries attend to seasonal patches, then one ordinal score."""
 
-    def __init__(self):
+    def __init__(self, positive_ratio=None):
+        """Build the shared score. positive_ratio is the prior for the shared bias.
+
+        One model serves all three horizons, so the last linear bias is a single
+        logit(p). The training loop passes p, the fraction of positive
+        (window, threshold) pairs in that training fold. a7, a5, and a3 stay at
+        zero; those cuts are what later separate 3, 5, and 7 days.
+        """
         super().__init__()
         # One table for both sequences. Slot i gets the same vector on each side.
         self.position = nn.Parameter(torch.empty(N_PATCHES, D_MODEL))
@@ -117,6 +125,10 @@ class PatchOrdinalTransformer(nn.Module):
             nn.ReLU(),
             nn.Linear(MLP_HIDDEN // 2, 1),
         )
+        # Shared bias. Shifts eta for every horizon; it cannot set three rates.
+        if positive_ratio is not None:
+            with torch.no_grad():
+                self.mlp[-1].bias.fill_(_output_bias_from_prevalence(positive_ratio))
         # Free scalars. softplus below forces c3 > c5 > c7.
         self.a7 = nn.Parameter(torch.zeros(()))
         self.a5 = nn.Parameter(torch.zeros(()))
@@ -169,11 +181,11 @@ def link_probabilities(eta, c3, c5, c7):
 
 
 def focal_bce(eta, cutpoints, bits):
-    """Mean focal loss on the three threshold bits. Focal multiplies each bit's BCE.
+    """Mean focal loss over every (window, threshold) bit in the batch.
 
-    The logit for a threshold is eta minus that threshold's cutpoint. alpha and
-    gamma match the MLP, so an easy bit is down-weighted and a hard bit stays
-    close to ordinary BCE.
+    The logit for a threshold is eta minus that threshold's cutpoint. A batch
+    of 32 windows gives 96 terms. alpha and gamma match the MLP, so an easy bit
+    is down-weighted and a hard bit stays close to ordinary BCE.
     """
     c3, c5, c7 = cutpoints
     logits = torch.stack((eta - c3, eta - c5, eta - c7), dim=1)
@@ -208,6 +220,63 @@ class PatchRows(Dataset):
             torch.from_numpy(seasonal),
             torch.from_numpy(self.labels[row].copy()),
         )
+
+
+class PositivePointBatchSampler(Sampler):
+    """Batches of whole windows with a fixed floor of positive (window, threshold) points.
+
+    Each window carries one bit per threshold, so a batch of batch_size windows
+    is batch_size * n_thresholds points. Positive windows (any bit is 1) are
+    added until their positive bits reach target_points. The rest of the batch
+    is all-zero windows.
+
+    Both pools are shuffled once per epoch and walked in order. Negatives are
+    used at most once per epoch. Positives are fewer than the batches need, so
+    that list is reshuffled when it runs out. No window repeats inside a batch.
+    """
+
+    def __init__(self, labels, batch_size, target_points):
+        labels = np.asarray(labels)
+        self.batch_size = batch_size
+        self.target_points = target_points
+        self.positive_counts = labels.sum(axis=1)
+        self.positive_indices = np.where(self.positive_counts > 0)[0]
+        self.negative_indices = np.where(self.positive_counts == 0)[0]
+        self.num_batches = math.ceil(len(labels) / batch_size)
+
+    def __len__(self):
+        return self.num_batches
+
+    def __iter__(self):
+        positives = np.random.permutation(self.positive_indices)
+        negatives = np.random.permutation(self.negative_indices)
+        pos_pointer = 0
+        neg_pointer = 0
+
+        for _ in range(self.num_batches):
+            batch = []
+            points = 0
+            # Stop at the target, at a full batch, or when every positive is already here.
+            while (points < self.target_points and len(batch) < self.batch_size
+                   and len(batch) < len(positives)):
+                if pos_pointer == len(positives):
+                    positives = np.random.permutation(self.positive_indices)
+                    pos_pointer = 0
+                window = int(positives[pos_pointer])
+                pos_pointer += 1
+                # Can happen only right after a reshuffle.
+                if window in batch:
+                    continue
+                batch.append(window)
+                points += int(self.positive_counts[window])
+
+            fill = self.batch_size - len(batch)
+            batch.extend(negatives[neg_pointer:neg_pointer + fill].tolist())
+            neg_pointer += fill
+
+            np.random.shuffle(batch)
+            if batch:
+                yield batch
 
 
 def assert_nested(labels):
@@ -514,21 +583,25 @@ def train(output_dir):
     pin = device == 'cuda'
 
     for fold, (train_idx, val_idx) in enumerate(folds, start=1):
-        train_positive = y_class[train_idx] > 0
-        positive_rate = float(train_positive.mean()) if len(train_idx) else 0.0
-        positive_ratio = min(2.0 * positive_rate, 1.0)
+        # p is over every (window, threshold) point in the training fold.
+        train_labels = labels[train_idx]
+        p = float(train_labels.mean()) if len(train_idx) else 0.0
+        # Batches are sampled at three times that rate. The bias starts at p itself.
+        q = min(3.0 * p, 1.0)
+        points_per_batch = BATCH_SIZE * train_labels.shape[1]
+        target_points = int(round(q * points_per_batch))
+        output_bias = _output_bias_from_prevalence(p)
         tprint(
-            f'Fold {fold}/{K}: {len(train_idx)} train rows, {len(val_idx)} val rows, '
-            f'{EPOCHS} epochs | positive ratio {positive_ratio:.4f} '
-            f'(2 x train rate {positive_rate:.4f})'
+            f'Fold {fold}/{K}: {len(train_idx)} train windows, {len(val_idx)} val windows, '
+            f'{EPOCHS} epochs | p {p:.4f} | q {q:.4f} | '
+            f'target {target_points} positive points per {points_per_batch} | '
+            f'output bias {output_bias:.4f}'
         )
-        model = PatchOrdinalTransformer().to(device)
+        model = PatchOrdinalTransformer(positive_ratio=p).to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=LR)
         train_loader = DataLoader(
             _subset(loaded, train_idx),
-            batch_sampler=UniformClassBatchSampler(
-                train_positive.astype(np.int64), BATCH_SIZE, positive_ratio,
-            ),
+            batch_sampler=PositivePointBatchSampler(train_labels, BATCH_SIZE, target_points),
             pin_memory=pin,
         )
         val_rows = _subset(loaded, val_idx)

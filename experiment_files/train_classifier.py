@@ -24,8 +24,6 @@ Outputs
 """
 
 import os
-import json
-import time
 import pickle as pl
 
 import matplotlib.pyplot as plt
@@ -64,32 +62,6 @@ from constants import (
 from unlabelled.gap_labels import apply_gap_labels, get_gap_sampler
 
 
-# #region agent log
-def _dbg(hypothesis_id, location, message, data, run_id="post-fix"):
-    rec = {
-        "sessionId": "a9ef32",
-        "runId": run_id,
-        "hypothesisId": hypothesis_id,
-        "location": location,
-        "message": message,
-        "data": data,
-        "timestamp": int(time.time() * 1000),
-    }
-    line = json.dumps(rec, default=str) + "\n"
-    for path in (
-        "/home/agoyal33/timeseries_with_chronos/.cursor/debug-a9ef32.log",
-        str(RESULTS_DIR / "debug-a9ef32.ndjson"),
-    ):
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "a") as f:
-                f.write(line)
-        except Exception:
-            pass
-    tprint(f"[dbg {hypothesis_id}] {message} {data}")
-# #endregion
-
-
 class EmbeddingDataset(Dataset):
     """Indexable (embedding, label) pairs for DataLoader."""
 
@@ -111,6 +83,11 @@ def _output_bias_from_prevalence(positive_ratio, eps=1e-6):
     """Initialize output bias as log(p / (1 - p)), p = positives / total."""
     p = float(np.clip(positive_ratio, eps, 1.0 - eps))
     return math.log(p / (1.0 - p))
+
+
+def _twice_capped(positive_rate):
+    """Batch target min(2p, 1). p is this fold's training labels, not the full table."""
+    return min(2.0 * float(positive_rate), 1.0)
 
 
 class Classifier(nn.Module):
@@ -140,87 +117,138 @@ class Classifier(nn.Module):
 
 
 class UniformClassBatchSampler(Sampler):
-    """Spread positives across batches, then fill each batch with negatives.
+    """One epoch is a fixed multiset: k copies of every positive, every negative once.
 
-    Default (positive_ratio=None): each batch gets an equal share of all
-    positives (~n_pos / num_batches), remainder filled with negatives.
-
-    With positive_ratio set (e.g. 0.1): each batch starts from that equal
-    share, then tops up to positive_ratio * batch_size by sampling extra
-    positives from indices not already in the batch (reuse across batches OK).
+    k is `positive_copies`. The batch positive ratio is not chosen separately.
+    It is the positive share of that multiset, so both arrays run out together.
+    Shuffling changes order only. A partial redraw would make epoch losses
+    incomparable, so the fractional part of k is chosen once per sampler.
     """
 
-    def __init__(self, labels, batch_size, positive_ratio=None):
-        """Index positives/negatives once; batch count is ceil(N / batch_size)."""
+    def __init__(self, labels, batch_size, positive_copies=2):
+        """Index each class once. The extra positives for a fractional k stay frozen."""
+        if batch_size < 1:
+            raise ValueError('batch_size must be positive')
+        if positive_copies < 0:
+            raise ValueError('positive_copies must be >= 0')
         self.labels = np.asarray(labels)
-        self.batch_size = batch_size
-        self.positive_ratio = positive_ratio
-
+        self.batch_size = int(batch_size)
+        self.positive_copies = float(positive_copies)
         self.positive_indices = np.where(self.labels == 1)[0]
         self.negative_indices = np.where(self.labels == 0)[0]
+        self.extra_positive_indices = self._frozen_fraction()
 
-        self.num_samples = len(self.labels)
-        self.num_batches = math.ceil(self.num_samples / self.batch_size)
+    def _frozen_fraction(self):
+        """The non-integer part of k, chosen once so every epoch keeps those rows."""
+        whole = int(math.floor(self.positive_copies))
+        frac = self.positive_copies - whole
+        n_pos = len(self.positive_indices)
+        extra_n = int(round(frac * n_pos))
+        if extra_n == 0 or n_pos == 0:
+            return np.array([], dtype=np.int64)
+        # Same indices every epoch. np.where order is stable for this fold.
+        picked = np.random.RandomState(0).choice(
+            self.positive_indices, size=extra_n, replace=False,
+        )
+        return np.asarray(picked, dtype=np.int64)
 
-    def _target_positives_per_batch(self):
-        """Hard cap of positives per batch when positive_ratio is set."""
-        if self.positive_ratio is None:
+    def _positive_multiset(self):
+        """k copies of every positive, plus the frozen fractional rows."""
+        if len(self.positive_indices) == 0 or self.positive_copies == 0:
+            return np.array([], dtype=np.int64)
+        whole = int(math.floor(self.positive_copies))
+        parts = []
+        if whole:
+            parts.append(np.tile(self.positive_indices, whole))
+        if len(self.extra_positive_indices):
+            parts.append(self.extra_positive_indices)
+        if not parts:
+            return np.array([], dtype=np.int64)
+        return np.concatenate(parts)
+
+    @property
+    def batch_positive_ratio(self):
+        """Positive share of the epoch multiset. Full batches are filled to this."""
+        total = len(self._positive_multiset()) + len(self.negative_indices)
+        if total == 0:
+            return 0.0
+        return len(self._positive_multiset()) / total
+
+    def _quotas(self, n_pos_copies, n_neg):
+        """Seats per full batch. Keep both classes present when the batch can hold them."""
+        if n_pos_copies == 0 or n_neg == 0 or self.batch_size == 1:
             return None
-        return min(int(round(self.positive_ratio * self.batch_size)), self.batch_size)
+        ratio = n_pos_copies / (n_pos_copies + n_neg)
+        n_pos_seats = int(round(ratio * self.batch_size))
+        n_pos_seats = min(max(n_pos_seats, 1), self.batch_size - 1)
+        return n_pos_seats, self.batch_size - n_pos_seats
 
-    def _positives_for_batch(self, base_chunk, all_positives):
-        """Uniform chunk plus optional top-up / trim to hit positive_ratio."""
-        batch_pos = list(base_chunk)
-        target = self._target_positives_per_batch()
-        if target is None or len(all_positives) == 0:
-            return batch_pos
+    def _epoch_batches(self):
+        """Shuffle order, then walk each array once. No row is dropped or redrawn."""
+        positives = self._positive_multiset().copy()
+        negatives = self.negative_indices.copy()
+        np.random.shuffle(positives)
+        np.random.shuffle(negatives)
+        n_pos_copies = len(positives)
+        n_neg = len(negatives)
+        if n_pos_copies + n_neg == 0:
+            return []
 
-        if len(batch_pos) > target:
-            np.random.shuffle(batch_pos)
-            return batch_pos[:target]
+        quotas = self._quotas(n_pos_copies, n_neg)
+        if quotas is None:
+            # One class, or a batch of 1: still emit every row in the multiset.
+            if n_pos_copies and n_neg:
+                rows = np.concatenate([positives, negatives])
+                np.random.shuffle(rows)
+            else:
+                rows = positives if n_pos_copies else negatives
+            return [
+                rows[start:start + self.batch_size].tolist()
+                for start in range(0, len(rows), self.batch_size)
+            ]
 
-        need = target - len(batch_pos)
-        if need == 0:
-            return batch_pos
+        n_pos_seats, n_neg_seats = quotas
+        batches = []
+        pos_at = 0
+        neg_at = 0
+        # Stop at the first array that cannot fill another full batch.
+        while pos_at + n_pos_seats <= n_pos_copies and neg_at + n_neg_seats <= n_neg:
+            batch = (
+                positives[pos_at:pos_at + n_pos_seats].tolist()
+                + negatives[neg_at:neg_at + n_neg_seats].tolist()
+            )
+            pos_at += n_pos_seats
+            neg_at += n_neg_seats
+            np.random.shuffle(batch)
+            batches.append(batch)
 
-        in_batch = set(batch_pos)
-        pool = [idx for idx in all_positives if idx not in in_batch]
-        if not pool:
-            return batch_pos
-
-        extra = np.random.choice(pool, size=need, replace=need > len(pool))
-        batch_pos.extend(extra.tolist())
-        return batch_pos
+        # Rounding leaves a tail. Keep it, in batch-sized pieces, so the epoch set stays exact.
+        rest = positives[pos_at:].tolist() + negatives[neg_at:].tolist()
+        for start in range(0, len(rest), self.batch_size):
+            chunk = rest[start:start + self.batch_size]
+            np.random.shuffle(chunk)
+            batches.append(chunk)
+        return batches
 
     def __iter__(self):
-        """Yield one shuffled batch of indices per epoch pass."""
-        positive_indices = self.positive_indices.copy()
-        negative_indices = self.negative_indices.copy()
-
-        np.random.shuffle(positive_indices)
-        np.random.shuffle(negative_indices)
-
-        positive_batches = list(np.array_split(positive_indices, self.num_batches))
-        np.random.shuffle(positive_batches)
-
-        negative_pointer = 0
-
-        for base_chunk in positive_batches:
-            batch = self._positives_for_batch(base_chunk, positive_indices)
-
-            negatives_needed = self.batch_size - len(batch)
-            batch.extend(
-                negative_indices[negative_pointer: negative_pointer + negatives_needed].tolist()
-            )
-            negative_pointer += negatives_needed
-
-            np.random.shuffle(batch)
-            if batch:
-                yield batch
+        """Yield this epoch's batches. The next call is a new order of the same rows."""
+        yield from self._epoch_batches()
 
     def __len__(self):
-        """Number of batches DataLoader should draw this epoch."""
-        return self.num_batches
+        """Batch count for this multiset. Order does not change it."""
+        n_pos_copies = len(self._positive_multiset())
+        n_neg = len(self.negative_indices)
+        if n_pos_copies + n_neg == 0:
+            return 0
+        quotas = self._quotas(n_pos_copies, n_neg)
+        if quotas is None:
+            return math.ceil((n_pos_copies + n_neg) / self.batch_size)
+        n_pos_seats, n_neg_seats = quotas
+        n_full = min(n_pos_copies // n_pos_seats, n_neg // n_neg_seats)
+        n_rest = (n_pos_copies - n_full * n_pos_seats) + (n_neg - n_full * n_neg_seats)
+        if n_rest == 0:
+            return n_full
+        return n_full + math.ceil(n_rest / self.batch_size)
 
 
 
@@ -397,17 +425,6 @@ class GapEpochLoader:
                     f"lab_1={lab_1_sum / n_logged:.1f} unlab_1={unlab_1_sum / n_logged:.1f} "
                     f"(target T={self.T})"
                 )
-                # #region agent log
-                _dbg("H3", "train_classifier.py:GapEpochLoader", "lab vs unlab ones per batch", {
-                    "fold": self.fold,
-                    "epoch": self._epoch,
-                    "mean_lab_1": lab_1_sum / n_logged,
-                    "mean_unlab_1": unlab_1_sum / n_logged,
-                    "T": int(self.T),
-                    "n_unknown": int(self.unknown_mask.sum()),
-                    "n_realized_ones": int(realized_ones.size),
-                })
-                # #endregion
             self._log_epoch_gaps(gap_chunks)
 
 
@@ -957,16 +974,6 @@ def _stack_emb(embeddings):
     """N×D float32 matrix; each row L2-normalized so labeled/unlabeled share scale."""
     mat = np.stack([np.asarray(e, dtype=np.float32).flatten() for e in embeddings])
     row_l2 = np.linalg.norm(mat, axis=1)
-    # #region agent log
-    _dbg("H6", "train_classifier.py:_stack_emb", "embedding L2 before unit-norm", {
-        "n": int(len(row_l2)),
-        "l2_mean": float(row_l2.mean()) if len(row_l2) else None,
-        "l2_std": float(row_l2.std()) if len(row_l2) else None,
-        "l2_min": float(row_l2.min()) if len(row_l2) else None,
-        "l2_max": float(row_l2.max()) if len(row_l2) else None,
-        "std": float(mat.std()) if mat.size else None,
-    })
-    # #endregion
     return mat / np.clip(row_l2[:, None], 1e-8, None)
 
 
@@ -1014,11 +1021,16 @@ def k_fold_cv(
     gamma=2.0,
     output_dir=None,
     batch_positive_ratio=None,
+    positive_copies=2,
     unlabeled=None,
     include_labeled=True,
     threshold_us=None,
 ):
-    """Grouped k-fold MLP. Split is labeled babies only; unlabeled never in val."""
+    """Grouped k-fold MLP. Split is labeled babies only; unlabeled never in val.
+
+    Labelled epochs use `positive_copies` of each positive row and every negative
+    once. `batch_positive_ratio` is only the gap-loader target.
+    """
     has_unlab = unlabeled is not None and len(unlabeled.get('embeddings') or []) > 0
     if include_labeled and len(embeddings) == 0:
         tprint('No embeddings to train on!')
@@ -1099,36 +1111,41 @@ def k_fold_cv(
             gap_spec = (un['y'], un['unknown'], un['we'], un['dt'])
             val_mat, val_y = lab_mat, lab_y
 
-        tprint(f'Fold {fold + 1}/{k}...', end=' ')
-
         if gap_spec is None:
+            # Ratio is the positive share of this fixed multiset, not a separate target.
+            batch_sampler = UniformClassBatchSampler(
+                labels=train_y,
+                batch_size=batch_size,
+                positive_copies=positive_copies,
+            )
+            tprint(
+                f"Fold {fold + 1}/{k}: positive copies {positive_copies:g} | "
+                f"batch positive ratio {batch_sampler.batch_positive_ratio:.4f}"
+            )
             train_loader = DataLoader(
                 EmbeddingDataset(train_mat, train_y),
-                batch_sampler=UniformClassBatchSampler(
-                    labels=train_y,
-                    batch_size=batch_size,
-                    positive_ratio=batch_positive_ratio,
-                ),
+                batch_sampler=batch_sampler,
             )
             train_pos_rate = train_y.mean()
         else:
+            # Gap labels change every epoch, so that loader keeps its own ratio.
+            if include_labeled and batch_positive_ratio is None:
+                fold_rate = float(np.mean(lab_y[train_idx]))
+                fold_ratio = _twice_capped(fold_rate)
+                tprint(
+                    f"Fold {fold + 1}/{k}: train positive rate {fold_rate:.4f} | "
+                    f"batch target {fold_ratio:.4f}"
+                )
+            else:
+                fold_ratio = batch_positive_ratio
+                tprint(f'Fold {fold + 1}/{k}...')
             realized, unknown, we, dt = gap_spec
             train_loader = GapEpochLoader(
                 train_mat, realized, unknown, we, dt,
-                threshold_us, batch_size, batch_positive_ratio, gap_sampler,
+                threshold_us, batch_size, fold_ratio, gap_sampler,
                 log_dir=output_dir, fold=fold + 1,
             )
             train_pos_rate = train_loader.first_pass_positive_rate()
-            # #region agent log
-            _dbg("H4", "train_classifier.py:first_pass", "gap-train MLP bias and T", {
-                "fold": fold + 1,
-                "train_pos_rate": float(train_pos_rate),
-                "T": int(train_loader.T),
-                "batch_size": int(batch_size),
-                "n_train": int(train_loader.n),
-                "n_unknown": int(train_loader.unknown_mask.sum()),
-            })
-            # #endregion
 
         val_loader = DataLoader(
             EmbeddingDataset(val_mat, val_y), batch_size=batch_size
@@ -1144,24 +1161,21 @@ def k_fold_cv(
         for epoch in range(1, epochs + 1):
             if isinstance(train_loader, GapEpochLoader):
                 train_loader.log_diagnostics = True
-            train_loss = _run_epoch( model, train_loader, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses)
-            train_losses.append(train_loss)
-            if isinstance(train_loader, GapEpochLoader):
+                train_loss = _run_epoch(
+                    model, train_loader, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses,
+                )
                 train_loader.log_diagnostics = False
-            train_eval = _evaluate(model, train_loader, device)
+                # Gap labels are redrawn on each pass; that loader is unchanged.
+                train_eval = _evaluate(model, train_loader, device)
+            else:
+                # One sampler pass. A second pass would reshuffle and score different rows.
+                epoch_batches = list(train_loader)
+                train_loss = _run_epoch(
+                    model, epoch_batches, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses,
+                )
+                train_eval = _evaluate(model, epoch_batches, device)
+            train_losses.append(train_loss)
             train_accs.append(train_eval['accuracy'])
-            # #region agent log
-            _dbg("H1", "train_classifier.py:epoch_train", "train loss vs second-pass train acc", {
-                "fold": fold + 1,
-                "epoch": epoch,
-                "train_loss": float(train_loss),
-                "train_acc_second_pass": float(train_eval["accuracy"]),
-                "train_eval_prevalence": float(train_eval["prevalence"]),
-                "train_eval_pred_rate": float((train_eval["probs"] >= 0.5).mean()) if len(train_eval["probs"]) else None,
-                "train_eval_prob_mean": float(train_eval["probs"].mean()) if len(train_eval["probs"]) else None,
-                "gap_loader": isinstance(train_loader, GapEpochLoader),
-            })
-            # #endregion
 
             if epoch % 5 == 0:
                 val_loss = _run_epoch(model, val_loader, device, None, use_focal_loss, alpha, gamma)
@@ -1169,36 +1183,9 @@ def k_fold_cv(
                 val_losses.append(val_loss)
                 val_accs.append(val_eval['accuracy'])
                 val_epochs.append(epoch)
-                # #region agent log
-                _dbg("H2", "train_classifier.py:epoch_val", "val loss/acc and prediction collapse", {
-                    "fold": fold + 1,
-                    "epoch": epoch,
-                    "val_loss": float(val_loss),
-                    "val_acc": float(val_eval["accuracy"]),
-                    "val_prevalence": float(val_eval["prevalence"]),
-                    "val_pred_rate": float((val_eval["probs"] >= 0.5).mean()) if len(val_eval["probs"]) else None,
-                    "val_prob_min": float(val_eval["probs"].min()) if len(val_eval["probs"]) else None,
-                    "val_prob_max": float(val_eval["probs"].max()) if len(val_eval["probs"]) else None,
-                    "val_prob_mean": float(val_eval["probs"].mean()) if len(val_eval["probs"]) else None,
-                    "val_recall": float(val_eval["recall"]),
-                })
-                # #endregion
 
         # One full val pass after training (final epoch weights). Same labels/probs as metrics.
         val_result = _evaluate(model, val_loader, device)
-        # #region agent log
-        _dbg("H5", "train_classifier.py:final_val", "final val vs prevalence", {
-            "fold": fold + 1,
-            "acc": float(val_result["accuracy"]),
-            "auc": float(val_result["auc"]) if val_result["auc"] == val_result["auc"] else None,
-            "prevalence": float(val_result["prevalence"]),
-            "pred_rate": float((val_result["probs"] >= 0.5).mean()),
-            "prob_mean": float(val_result["probs"].mean()),
-            "include_labeled": include_labeled,
-            "has_unlab": has_unlab,
-            "epochs": epochs,
-        })
-        # #endregion
         fold_y_true.append(val_result['labels'])
         fold_y_probs.append(val_result['probs'])
         metrics = {name: val_result[name] for name in ('accuracy', 'precision', 'recall', 'f1', 'auc', 'average_precision', 'prevalence')}
@@ -1291,6 +1278,7 @@ def train_and_save_results(
     batch_size=400,
     lr=0.0006,
     batch_positive_ratio=None,
+    positive_copies=2,
     binning_mode='seasonal',
     output_suffix='',
     unlabeled=None,
@@ -1304,18 +1292,18 @@ def train_and_save_results(
     """
     tprint(f"\n{'=' * 80}\nThreshold: {threshold_days} days ({loss_name})\n{'=' * 80}")
 
-    labels_arr = np.asarray(labels, dtype=int)
-    dataset_pos_rate = float(labels_arr.mean()) if len(labels_arr) else float('nan')
-    # Labeled in this run: 2× full labeled table (same R every fold). Unlabeled-only: config.
-    if batch_positive_ratio is None:
-        batch_positive_ratio = (
-            min(2.0 * dataset_pos_rate, 1.0) if include_labeled else UNLABELED_BATCH_POSITIVE_RATIO
+    # Each labelled fold sets its own target from its training rows.
+    # Site-only training has no labelled fold, so it keeps the fixed config rate.
+    if batch_positive_ratio is None and not include_labeled:
+        batch_positive_ratio = UNLABELED_BATCH_POSITIVE_RATIO
+    if include_labeled and batch_positive_ratio is None:
+        tprint(
+            f"Labelled epochs: {positive_copies:g} copies of each positive training row, "
+            "every negative row once"
         )
-    r_note = (
-        f"2 × labeled dataset rate {dataset_pos_rate:.4f}"
-        if include_labeled else "UNLABELED_BATCH_POSITIVE_RATIO"
-    )
-    tprint(f"Train batch positive ratio: {batch_positive_ratio:.4f} ({r_note})")
+    else:
+        source = "caller" if include_labeled else "UNLABELED_BATCH_POSITIVE_RATIO"
+        tprint(f"Train batch positive ratio: {batch_positive_ratio:.4f} ({source})")
 
     loss_suffix = 'focal' if use_focal_loss else 'ce'
     # Explicit suffix from main (incl. _concat / mix) overrides mode-only naming.
@@ -1343,6 +1331,7 @@ def train_and_save_results(
         gamma=gamma,
         output_dir=output_dir,
         batch_positive_ratio=batch_positive_ratio,
+        positive_copies=positive_copies,
         unlabeled=unlabeled,
         include_labeled=include_labeled,
         threshold_us=threshold_days * 86400 * US_PER_SECOND,
@@ -1405,6 +1394,7 @@ def k_fold_cv_multi_threshold(
     gamma=2.0,
     output_dir=None,
     batch_positive_ratio=None,
+    positive_copies=2,
 ):
     """Grouped k-fold with ONE model per fold shared by every threshold.
 
@@ -1413,7 +1403,16 @@ def k_fold_cv_multi_threshold(
     and only then repeat each window per threshold, so a window's copies never
     straddle train and val. Val is scored per threshold with the k_fold_cv
     metrics. Returns {threshold_days: results dict}.
+
+    Each labelled epoch holds `positive_copies` of every positive row and every
+    negative row once. The batch ratio is that multiset's positive share.
     """
+    # Kept so older callers still load. Labelled epochs are sized by positive_copies.
+    if batch_positive_ratio is not None:
+        tprint(
+            "batch_positive_ratio is not used for multi-threshold epochs; "
+            f"positive_copies={positive_copies:g} fixes the rows in each epoch"
+        )
     thresholds = sorted(labels_by_threshold)
     # L2-normalize before appending the code, so the code stays exactly 0/1.
     emb = _stack_emb(embeddings)
@@ -1449,11 +1448,18 @@ def k_fold_cv_multi_threshold(
         X_tr, y_tr, _ = _expand_by_threshold(emb, Y, train_idx, codes)
         X_va, y_va, thr_va = _expand_by_threshold(emb, Y, val_idx, codes)
 
+        # y_tr is this fold's training rows only, repeated once per horizon.
+        batch_sampler = UniformClassBatchSampler(
+            labels=y_tr, batch_size=batch_size, positive_copies=positive_copies,
+        )
+        tprint(
+            f"  positive copies {positive_copies:g} | "
+            f"batch positive ratio {batch_sampler.batch_positive_ratio:.4f}"
+        )
+
         train_loader = DataLoader(
             EmbeddingDataset(X_tr, y_tr),
-            batch_sampler=UniformClassBatchSampler(
-                labels=y_tr, batch_size=batch_size, positive_ratio=batch_positive_ratio,
-            ),
+            batch_sampler=batch_sampler,
         )
         val_loader = DataLoader(EmbeddingDataset(X_va, y_va), batch_size=batch_size)
         model = Classifier(X_tr.shape[1], positive_ratio=y_tr.mean()).to(device)
@@ -1463,10 +1469,12 @@ def k_fold_cv_multi_threshold(
         train_losses, train_accs, train_interval_losses = [], [], []
         val_losses, val_accs, val_epochs = [], [], []
         for epoch in range(1, epochs + 1):
+            # Same rows for this epoch's loss and accuracy.
+            epoch_batches = list(train_loader)
             train_losses.append(_run_epoch(
-                model, train_loader, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses
+                model, epoch_batches, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses
             ))
-            train_accs.append(_evaluate(model, train_loader, device)['accuracy'])
+            train_accs.append(_evaluate(model, epoch_batches, device)['accuracy'])
             if epoch % 5 == 0:
                 val_losses.append(_run_epoch(model, val_loader, device, None, use_focal_loss, alpha, gamma))
                 val_accs.append(_evaluate(model, val_loader, device)['accuracy'])
@@ -1582,6 +1590,7 @@ def train_and_save_results_multi_threshold(
     batch_size=400,
     lr=0.0006,
     output_suffix='',
+    positive_copies=2,
 ):
     """Train ONE model for all thresholds and write one results pickle per threshold.
 
@@ -1592,10 +1601,11 @@ def train_and_save_results_multi_threshold(
     thresholds = sorted(labels_by_threshold)
     tprint(f"\n{'=' * 80}\nThresholds: {thresholds} days, one shared model ({loss_name})\n{'=' * 80}")
 
-    # Same rule as train_and_save_results (2 × labelled positive rate), over every threshold's rows.
-    pooled_pos_rate = float(np.mean([labels_by_threshold[t] for t in thresholds]))
-    batch_positive_ratio = min(2.0 * pooled_pos_rate, 1.0)
-    tprint(f"Train batch positive ratio: {batch_positive_ratio:.4f} (2 × pooled labeled rate {pooled_pos_rate:.4f})")
+    # k copies of each positive training row, and every negative row once.
+    tprint(
+        f"Labelled epochs: {positive_copies:g} copies of each positive training row, "
+        "every negative row once"
+    )
 
     loss_suffix = 'focal' if use_focal_loss else 'ce'
     suffix = output_suffix + MULTI_THRESHOLD_SUFFIX
@@ -1617,7 +1627,7 @@ def train_and_save_results_multi_threshold(
         use_focal_loss=use_focal_loss,
         gamma=gamma,
         output_dir=output_dir,
-        batch_positive_ratio=batch_positive_ratio,
+        positive_copies=positive_copies,
     )
 
     for t, result in results.items():

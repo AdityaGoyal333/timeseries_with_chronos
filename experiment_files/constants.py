@@ -138,7 +138,7 @@ def unlabeled_vitals_dir(site):
 
 
 # Train-batch positive fraction when classify train is unlabelled sites only.
-# Labeled-in-train still uses 2× full labelled prevalence (see train_classifier).
+# A labelled run uses 2× that fold's training rate (see train_classifier).
 UNLABELED_BATCH_POSITIVE_RATIO = 0.10
 
 
