@@ -4,11 +4,13 @@
 One row is one fine-grained slice plus the seasonal row of the same 80-hour
 window. The two sequences stay separate. Run from experiment_files/:
 
-  python transformer_classifier.py
-  python transformer_classifier.py --output-dir ../results_transformerclassifier
+  python transformer_classifier.py --alpha 0.90 0.95 --gamma 5 --lr 0.0006 --l2 0.0001
 
-Plots and pickles go directly under the output directory, with 3d/, 5d/, and
-7d/ subfolders. The default directory sits next to results/.
+Train babies are swept. The winner is refit on train plus validation, then the
+held-out test babies are scored. Plots and pickles go under the output
+directory, with 3d/, 5d/, and 7d/ subfolders. The W&B charts are the MLP
+figures, fed one row per bit. The PNGs stay on the sampler loss and the
+ordinal accuracy.
 """
 
 import argparse
@@ -41,18 +43,24 @@ from train_classifier import (
     _compute_pr_curve,
     _compute_roc_curve,
     _confusion_matrix_counts,
+    _chart_step,
+    _emit_holdout_figures,
+    _group_metrics,
+    _tally_class,
     _plot_pr_curve,
     _plot_roc_curve,
+    _pooled_by_horizon,
     _predictions_from_probs,
     _save_confusion_matrix_plot,
-    _save_cumulative_accuracy_curve,
-    _save_cumulative_confusion_matrix,
-    _save_cumulative_loss_curve,
-    _save_cumulative_pr_added,
-    _save_cumulative_roc_added,
-    _save_fold_probabilities,
     _save_interval_loss_curve,
-    _save_loss_curve,
+    _setting_token,
+    _strip_epoch,
+    _wandb_close,
+    _wandb_open,
+    group_folds,
+    iter_hparams,
+    role_indices,
+    select_hparams,
 )
 
 # Training batch stays 32. Eval has no backward graph, so it can take a wider batch.
@@ -63,14 +71,9 @@ D_MODEL = 1536
 N_HEADS = 4
 FFN_DIM = 4 * D_MODEL
 MLP_HIDDEN = 1024
-EPOCHS = 100
-LR = 0.0001
+# Default for split_by_baby. train() takes its fold counts from the CLI.
 K = 5
 DECISION_THRESHOLD = 0.5
-# Same focal settings as the MLP: positives get 0.95, negatives get 0.05, gamma 2.
-FOCAL_ALPHA = 0.95
-FOCAL_GAMMA = 2.0
-LOSS_NAME = f'Focal (alpha={FOCAL_ALPHA}, gamma={FOCAL_GAMMA})'
 METRIC_NAMES = (
     'accuracy', 'precision', 'recall', 'f1', 'auc', 'average_precision', 'prevalence',
 )
@@ -180,17 +183,16 @@ def link_probabilities(eta, c3, c5, c7):
     return thresholds, classes
 
 
-def focal_bce(eta, cutpoints, bits):
+def focal_bce(eta, cutpoints, bits, alpha, gamma):
     """Mean focal loss over every (window, threshold) bit in the batch.
 
     The logit for a threshold is eta minus that threshold's cutpoint. A batch
-    of 32 windows gives 96 terms. alpha and gamma match the MLP, so an easy bit
-    is down-weighted and a hard bit stays close to ordinary BCE.
+    of 32 windows gives 96 terms. alpha and gamma come from the sweep.
     """
     c3, c5, c7 = cutpoints
     logits = torch.stack((eta - c3, eta - c5, eta - c7), dim=1)
     return sigmoid_focal_loss(
-        logits, bits.float(), alpha=FOCAL_ALPHA, gamma=FOCAL_GAMMA, reduction='mean',
+        logits, bits.float(), alpha=alpha, gamma=gamma, reduction='mean',
     )
 
 
@@ -458,10 +460,13 @@ def _class_prediction(eta, cutpoints):
     return classes.argmax(dim=1)
 
 
-def _run_epoch(model, loader, device, optimizer=None, interval_losses=None):
-    """Train when an optimizer is passed. Returns mean focal loss and class accuracy.
+def _run_epoch(model, loader, device, optimizer=None, interval_losses=None, *, alpha, gamma, chart=None):
+    """Train when an optimizer is passed. Returns mean focal loss and ordinal accuracy.
 
-    Accuracy is computed on this pass. A second walk would reread every memmap row.
+    The returned accuracy is the ordinal class, for the PNG. chart, when passed
+    on a training call, records the per-bit 0.5 call from this same forward.
+    A second walk would reread every memmap row after the weights have moved.
+    The returned loss is the focal mean. Adam's weight decay is not added to it.
     """
     training = optimizer is not None
     model.train(training)
@@ -469,15 +474,31 @@ def _run_epoch(model, loader, device, optimizer=None, interval_losses=None):
     correct = 0
     count = 0
     interval_loss = 0.0
+    class_n = [0, 0]
+    class_loss_sum = [0.0, 0.0]
+    class_correct = [0, 0]
     context = torch.enable_grad() if training else torch.inference_mode()
     with context:
         for batch_idx, (fine, seasonal, bits) in enumerate(loader, start=1):
             fine, seasonal, bits = _move_batch(fine, seasonal, bits, device)
             with _cuda_autocast(device):
                 eta = model(fine, seasonal)
-                loss = focal_bce(eta, model.cutpoints(), bits)
+                cuts = model.cutpoints()
+                # The chart needs each bit. The backward uses their mean, which is focal_bce.
+                if chart is not None and training:
+                    logits = torch.stack((eta - cuts[0], eta - cuts[1], eta - cuts[2]), dim=1)
+                    bit_loss = sigmoid_focal_loss(
+                        logits, bits.float(), alpha=alpha, gamma=gamma, reduction='none',
+                    )
+                    loss = bit_loss.mean()
+                else:
+                    bit_loss = None
+                    loss = focal_bce(eta, cuts, bits, alpha, gamma)
             with torch.no_grad():
-                predicted = _class_prediction(eta.detach(), model.cutpoints())
+                predicted = _class_prediction(eta.detach(), cuts)
+                if bit_loss is not None:
+                    pred = (torch.sigmoid(logits.detach().float()) >= DECISION_THRESHOLD).long()
+                    _tally_class(bit_loss, bits, pred, class_n, class_loss_sum, class_correct)
             if training:
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -494,18 +515,38 @@ def _run_epoch(model, loader, device, optimizer=None, interval_losses=None):
     remaining = len(loader) % 5
     if training and interval_losses is not None and remaining > 0:
         interval_losses.append(interval_loss / remaining)
+    if chart is not None and training:
+        by_class, pooled = _chart_step(class_n, class_loss_sum, class_correct)
+        chart['by_class'] = by_class
+        chart['pooled'] = pooled
     return total / max(count, 1), correct / max(count, 1)
 
 
-def _save_accuracy_curve(train_accs, val_accs, val_epochs, path):
-    """Per-fold train (every epoch) and val (every 5 epochs) class-accuracy PNG."""
+def _save_loss_curve(train_losses, eval_losses, eval_epochs, path, eval_name):
+    """Train every epoch, and the held-out split every epoch."""
+    train_epochs = np.arange(1, len(train_losses) + 1)
+    plt.figure(figsize=(8, 5))
+    plt.plot(train_epochs, train_losses, label='Train (every epoch)')
+    plt.plot(eval_epochs, eval_losses, label=f'{eval_name} (every epoch)', marker='o', markersize=4)
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.title('Training and held-out loss')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(path, dpi=150)
+    plt.close()
+
+
+def _save_accuracy_curve(train_accs, eval_accs, eval_epochs, path, eval_name):
+    """Train every epoch, and the held-out split every epoch."""
     train_epochs = np.arange(1, len(train_accs) + 1)
     plt.figure(figsize=(8, 5))
     plt.plot(train_epochs, train_accs, label='Train (every epoch)')
-    plt.plot(val_epochs, val_accs, label='Val (every 5 epochs)', marker='o', markersize=4)
+    plt.plot(eval_epochs, eval_accs, label=f'{eval_name} (every epoch)', marker='o', markersize=4)
     plt.xlabel('Epoch')
     plt.ylabel('Accuracy')
-    plt.title('Training and validation accuracy')
+    plt.title('Training and held-out accuracy')
     plt.legend()
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
@@ -541,14 +582,233 @@ def _subset(loaded, row_ids):
     )
 
 
-def train(output_dir):
-    """Five baby-grouped folds. One module per fold scores every threshold."""
+def _flat_bits(matrix):
+    """(n, 3) columns are 3, 5, and 7 days. Index 0, 1, 2 stays on its column.
+
+    None as the horizon index would collapse the three ROC charts into one.
+    """
+    matrix = np.asarray(matrix)
+    n_windows, n_horizons = matrix.shape
+    horizon = np.tile(np.arange(n_horizons, dtype=np.int64), n_windows)
+    return matrix.reshape(-1), horizon
+
+
+def _bit_chart_rows(model, rows, device, alpha, gamma):
+    """One forward per held-out window. Each of the three bits is one chart row.
+
+    Predictions are the 0.5 call on each bit. The ordinal class would make the
+    class charts wrong. select_hparams does not read this pass.
+    """
+    model.eval()
+    loader = DataLoader(
+        rows, batch_size=INFER_BATCH_SIZE, pin_memory=(device == 'cuda'),
+    )
+    losses, probs, labels = [], [], []
+    with torch.inference_mode():
+        for fine, seasonal, bits in loader:
+            fine, seasonal, bits = _move_batch(fine, seasonal, bits, device)
+            with _cuda_autocast(device):
+                eta = model(fine, seasonal)
+                c3, c5, c7 = model.cutpoints()
+                logits = torch.stack((eta - c3, eta - c5, eta - c7), dim=1)
+                bit_loss = sigmoid_focal_loss(
+                    logits, bits.float(), alpha=alpha, gamma=gamma, reduction='none',
+                )
+                thresholds, _classes = link_probabilities(eta, c3, c5, c7)
+            # NumPy cannot store bfloat16.
+            losses.append(bit_loss.float().cpu())
+            probs.append(thresholds.float().cpu())
+            labels.append(bits.cpu())
+    if not losses:
+        empty = np.zeros(0, dtype=np.float32)
+        horizon = np.zeros(0, dtype=np.int64)
+        return {
+            'losses': empty,
+            'preds': empty.astype(np.int64),
+            'labels': empty.astype(np.int64),
+            'probs': empty,
+            'horizon': horizon,
+        }
+    loss_m = torch.cat(losses).numpy()
+    prob_m = torch.cat(probs).numpy()
+    label_m = torch.cat(labels).numpy()
+    flat_loss, horizon = _flat_bits(loss_m)
+    flat_prob, _ = _flat_bits(prob_m)
+    flat_label, _ = _flat_bits(label_m)
+    return {
+        'losses': flat_loss,
+        'preds': (flat_prob >= DECISION_THRESHOLD).astype(np.int64),
+        'labels': flat_label.astype(np.int64),
+        'probs': flat_prob,
+        'horizon': horizon,
+    }
+
+
+def _append_chart_epoch(history, pooled, rows):
+    """Scalars for the epoch curve. The per-row losses stay out of the history."""
+    by_day = _group_metrics(
+        rows['losses'], rows['preds'], rows['labels'], rows['horizon'], THRESHOLDS_DAYS,
+    )
+    history.append(_strip_epoch(by_day))
+    pooled.append(_pooled_by_horizon(
+        rows['losses'], rows['preds'], rows['labels'], rows['horizon'], THRESHOLDS_DAYS,
+    ))
+    return by_day
+
+
+def _sampler_target(train_labels):
+    """Positive-bit target for this stage's own rows. Copies are not in p."""
+    p = float(train_labels.mean()) if len(train_labels) else 0.0
+    q = min(3.0 * p, 1.0)
+    points_per_batch = BATCH_SIZE * int(train_labels.shape[1])
+    target_points = int(round(q * points_per_batch))
+    return p, target_points
+
+
+def _save_stage_curves(curves, prefix, eval_name):
+    _save_loss_curve(
+        curves['train_losses'], curves['eval_losses'], curves['eval_epochs'],
+        f'{prefix}_loss.png', eval_name,
+    )
+    _save_accuracy_curve(
+        curves['train_accs'], curves['eval_accs'], curves['eval_epochs'],
+        f'{prefix}_accuracy.png', eval_name,
+    )
+    _save_interval_loss_curve(curves['train_interval_losses'], f'{prefix}_interval_loss.png')
+    tprint(f'  saved {prefix}_loss.png and {prefix}_accuracy.png')
+
+
+def _fit_stage(loaded, train_ids, eval_ids, epochs, alpha, gamma, lr, l2, device, pin, stage_name):
+    """New model on train_ids. Score eval_ids every epoch, with no weight update.
+
+    The last _run_epoch eval loss is the number a sweep compares. The train chart
+    comes from that training forward. The eval chart is a second forward and is
+    not that number. Test ids must not be passed here until the winner is chosen.
+    """
+    labels = loaded['labels']
+    train_labels = labels[train_ids]
+    p, target_points = _sampler_target(train_labels)
+    tprint(
+        f'{stage_name}: {len(train_ids)} train windows, {len(eval_ids)} eval windows, '
+        f'{epochs} epochs | p {p:.4f} | target {target_points} positive points | '
+        f'output bias {_output_bias_from_prevalence(p):.4f} | '
+        f'alpha {alpha} gamma {gamma} lr {lr} l2 {l2}'
+    )
+    # New weights each stage. The refit does not continue the sweep model.
+    model = PatchOrdinalTransformer(positive_ratio=p).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=l2)
+    train_loader = DataLoader(
+        _subset(loaded, train_ids),
+        batch_sampler=PositivePointBatchSampler(train_labels, BATCH_SIZE, target_points),
+        pin_memory=pin,
+    )
+    eval_rows = _subset(loaded, eval_ids)
+    eval_loader = DataLoader(eval_rows, batch_size=INFER_BATCH_SIZE, pin_memory=pin)
+    train_losses, train_accs, interval_losses = [], [], []
+    eval_losses, eval_accs, eval_epochs = [], [], []
+    train_history, eval_history = [], []
+    pooled_train, pooled_eval = [], []
+    cdf_by_day = None
+    last_eval = None
+    for epoch in range(1, epochs + 1):
+        chart = {}
+        train_loss, train_acc = _run_epoch(
+            model, train_loader, device, optimizer, interval_losses,
+            alpha=alpha, gamma=gamma, chart=chart,
+        )
+        # Eval rows are scored once. The sampler is not used on them.
+        eval_loss, eval_acc = _run_epoch(
+            model, eval_loader, device, alpha=alpha, gamma=gamma,
+        )
+        train_losses.append(train_loss)
+        train_accs.append(train_acc)
+        eval_losses.append(eval_loss)
+        eval_accs.append(eval_acc)
+        eval_epochs.append(epoch)
+        # Held-out rows were not in the training step. ROC and the CDF need them.
+        raw_eval = _bit_chart_rows(model, eval_rows, device, alpha, gamma)
+        train_history.append(chart['by_class'])
+        pooled_train.append(chart['pooled'])
+        eval_by_day = _append_chart_epoch(eval_history, pooled_eval, raw_eval)
+        if epoch == epochs:
+            # Ranking charts and the CDF use the rows. Earlier epochs keep the scalars.
+            cdf_by_day = eval_by_day
+            last_eval = {
+                'labels': raw_eval['labels'],
+                'probs': raw_eval['probs'],
+                'horizon': raw_eval['horizon'],
+                'threshold_days': THRESHOLDS_DAYS,
+            }
+        tprint(
+            f'  {stage_name} epoch {epoch}/{epochs}: '
+            f'train loss={train_loss:.4f} acc={train_acc:.3f} | '
+            f'eval loss={eval_loss:.4f} acc={eval_acc:.3f}'
+        )
+    curves = {
+        'train_losses': train_losses,
+        'train_accs': train_accs,
+        'train_interval_losses': interval_losses,
+        'eval_losses': eval_losses,
+        'eval_accs': eval_accs,
+        'eval_epochs': eval_epochs,
+    }
+    charts = {
+        'train_history': train_history,
+        'eval_history': eval_history,
+        'pooled_train': pooled_train,
+        'pooled_eval': pooled_eval,
+        'cdf_by_day': cdf_by_day,
+        'last_eval': last_eval,
+    }
+    return model, eval_rows, float(eval_losses[-1]), curves, charts
+
+
+def _write_horizon_plots(model, eval_rows, eval_idx, labels, horizon_dirs, tag, device):
+    """ROC, PR, and the 0.5 confusion matrix for each horizon of this split."""
+    threshold_probs = _predict_thresholds(model, eval_rows, device)
+    metrics = {}
+    for column, threshold_days in enumerate(THRESHOLDS_DAYS):
+        probs = threshold_probs[:, column]
+        labels_t = labels[eval_idx, column]
+        scores = _metrics(labels_t, probs)
+        metrics[threshold_days] = scores
+        pr_curve = _compute_pr_curve(labels_t, probs)
+        roc_curve_data = _compute_roc_curve(labels_t, probs)
+        horizon_prefix = os.path.join(horizon_dirs[threshold_days], tag)
+        _plot_pr_curve(pr_curve, f'{horizon_prefix}_pr.png')
+        _plot_roc_curve(roc_curve_data, f'{horizon_prefix}_roc.png')
+        matrix = _confusion_matrix_counts(labels_t, _predictions_from_probs(probs))
+        _save_confusion_matrix_plot(
+            matrix, f'{horizon_prefix}_confusion_matrix.png',
+            title=(
+                f'{threshold_days}d {tag} confusion matrix '
+                f'(threshold={DECISION_THRESHOLD})'
+            ),
+        )
+        tprint(
+            f"  {threshold_days}d: F1={scores['f1']:.3f} | Recall={scores['recall']:.3f} | "
+            f"AP={scores['average_precision']:.3f} | AUC={scores['auc']:.3f} "
+            f"(baseline AP={scores['prevalence']:.3f}) | mean prob={float(probs.mean()):.3f}"
+        )
+    crossed = float(np.mean(threshold_probs[:, 0] > threshold_probs[:, -1]))
+    tprint(
+        f'  rows with P({THRESHOLDS_DAYS[0]}d) > P({THRESHOLDS_DAYS[-1]}d): {crossed:.1%}'
+    )
+    return metrics
+
+
+def train(
+    output_dir, alphas, gammas, lrs, l2s, n_folds, n_train_folds, n_val_folds,
+    hp_epochs, train_epochs,
+):
+    """Sweep on train babies, refit the winner on train plus validation, score test."""
+    if hp_epochs < 1 or train_epochs < 1:
+        raise ValueError('hp-epochs and train-epochs must be at least 1')
     loaded = load_patch_rows()
     if loaded is None:
         return
     labels = loaded['labels']
     baby_ids = loaded['baby_ids']
-    y_class = labels.sum(axis=1)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     horizon_dirs = {}
@@ -557,16 +817,23 @@ def train(output_dir):
         horizon_dir.mkdir(parents=True, exist_ok=True)
         horizon_dirs[threshold_days] = horizon_dir
 
+    # Same baby split as the MLP: first folds train, next validate, the rest are test.
+    folds = group_folds(baby_ids, labels.sum(axis=1), n_folds)
+    train_idx, val_idx, test_idx = role_indices(folds, n_train_folds, n_val_folds)
     tprint(f"\n{'=' * 80}")
-    tprint(f'Thresholds: {list(THRESHOLDS_DAYS)} days, one shared model ({LOSS_NAME})')
+    tprint(f'Thresholds: {list(THRESHOLDS_DAYS)} days, one shared model')
     tprint(f'Patches: {N_PATCHES} x {D_MODEL}')
-    tprint('=' * 80)
+    tprint(
+        f'Holdout babies: folds={n_folds} train_folds={n_train_folds} '
+        f'val_folds={n_val_folds} test_folds={n_folds - n_train_folds - n_val_folds} | '
+        f'rows train={len(train_idx)} val={len(val_idx)} test={len(test_idx)}'
+    )
     for column, threshold_days in enumerate(THRESHOLDS_DAYS):
         values = labels[:, column]
         tprint(
             f'  {threshold_days}d: pos rate {values.mean():.3f} ({int(values.sum())} positives)'
         )
-    tprint(f'Rows: {len(labels)} | Babies: {len(set(baby_ids.tolist()))} | Folds: {K}')
+    tprint(f'Rows: {len(labels)} | Babies: {len(set(baby_ids.tolist()))}')
     tprint(f'Curves: {output_dir}')
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     # "high" enables TF32 for the Linear GEMMs. The default "highest" forces full float32.
@@ -574,174 +841,91 @@ def train(output_dir):
         torch.set_float32_matmul_precision('high')
     tprint(f'Device: {device} | matmul precision: {torch.get_float32_matmul_precision()}')
     tprint('=' * 80)
-
-    per_horizon = {
-        threshold_days: {'fold_metrics': [], 'fold_curve_data': [], 'y_true': [], 'y_probs': []}
-        for threshold_days in THRESHOLDS_DAYS
-    }
-    folds = split_by_baby(np.zeros((len(labels), 1)), y_class, baby_ids)
     pin = device == 'cuda'
 
-    for fold, (train_idx, val_idx) in enumerate(folds, start=1):
-        # p is over every (window, threshold) point in the training fold.
-        train_labels = labels[train_idx]
-        p = float(train_labels.mean()) if len(train_idx) else 0.0
-        # Batches are sampled at three times that rate. The bias starts at p itself.
-        q = min(3.0 * p, 1.0)
-        points_per_batch = BATCH_SIZE * train_labels.shape[1]
-        target_points = int(round(q * points_per_batch))
-        output_bias = _output_bias_from_prevalence(p)
-        tprint(
-            f'Fold {fold}/{K}: {len(train_idx)} train windows, {len(val_idx)} val windows, '
-            f'{EPOCHS} epochs | p {p:.4f} | q {q:.4f} | '
-            f'target {target_points} positive points per {points_per_batch} | '
-            f'output bias {output_bias:.4f}'
-        )
-        model = PatchOrdinalTransformer(positive_ratio=p).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=LR)
-        train_loader = DataLoader(
-            _subset(loaded, train_idx),
-            batch_sampler=PositivePointBatchSampler(train_labels, BATCH_SIZE, target_points),
-            pin_memory=pin,
-        )
-        val_rows = _subset(loaded, val_idx)
-        val_loader = DataLoader(val_rows, batch_size=INFER_BATCH_SIZE, pin_memory=pin)
-        train_losses, train_accs, interval_losses = [], [], []
-        val_losses, val_accs, val_epochs = [], [], []
-        for epoch in range(1, EPOCHS + 1):
-            tprint(f'  fold {fold} epoch {epoch}/{EPOCHS}')
-            train_loss, train_acc = _run_epoch(
-                model, train_loader, device, optimizer, interval_losses,
+    def _logged_stage(kind, job_type, name, alpha, gamma, lr, l2, train_ids, eval_ids, epochs):
+        # Failed init raises. Close in finally or the next candidate collides with this run.
+        _wandb_open(str(output_dir), job_type, name, {
+            'alpha': alpha,
+            'gamma': gamma,
+            'lr': lr,
+            'l2': l2,
+            'hp_epochs': hp_epochs,
+            'train_epochs': train_epochs,
+        })
+        try:
+            model, eval_rows, eval_loss, curves, charts = _fit_stage(
+                loaded, train_ids, eval_ids, epochs, alpha, gamma, lr, l2, device, pin, name,
             )
-            train_losses.append(train_loss)
-            train_accs.append(train_acc)
-            if epoch % 5 == 0:
-                val_loss, val_acc = _run_epoch(model, val_loader, device)
-                val_losses.append(val_loss)
-                val_accs.append(val_acc)
-                val_epochs.append(epoch)
-                tprint(
-                    f'  fold {fold} epoch {epoch}/{EPOCHS}: '
-                    f'train loss={train_loss:.4f} acc={train_acc:.3f} | '
-                    f'val loss={val_loss:.4f} acc={val_acc:.3f}'
-                )
-            else:
-                tprint(
-                    f'  fold {fold} epoch {epoch}/{EPOCHS}: '
-                    f'train loss={train_loss:.4f} acc={train_acc:.3f}'
-                )
-        shared_curves = {
-            'train_losses': train_losses,
-            'train_accs': train_accs,
-            'train_interval_losses': interval_losses,
-            'val_losses': val_losses,
-            'val_accs': val_accs,
-            'val_epochs': val_epochs,
-        }
-        prefix = os.path.join(output_dir, f'fold_{fold}')
-        _save_loss_curve(train_losses, val_losses, val_epochs, f'{prefix}_loss.png')
-        _save_accuracy_curve(train_accs, val_accs, val_epochs, f'{prefix}_accuracy.png')
-        _save_interval_loss_curve(interval_losses, f'{prefix}_interval_loss.png')
-        tprint(f'  saved {prefix}_loss.png and {prefix}_accuracy.png')
+            _save_stage_curves(curves, os.path.join(output_dir, name), kind)
+            _emit_holdout_figures(
+                kind,
+                charts['eval_history'],
+                charts['train_history'],
+                charts['pooled_train'],
+                charts['pooled_eval'],
+                charts['cdf_by_day'],
+                charts['last_eval'],
+            )
+            return model, eval_rows, eval_loss
+        finally:
+            _wandb_close()
 
-        # One pass reads both sequences and returns every threshold probability.
-        threshold_probs = _predict_thresholds(model, val_rows, device)
-        for column, threshold_days in enumerate(THRESHOLDS_DAYS):
-            probs = threshold_probs[:, column]
-            labels_t = labels[val_idx, column]
-            scores = _metrics(labels_t, probs)
-            pr_curve = _compute_pr_curve(labels_t, probs)
-            roc_curve_data = _compute_roc_curve(labels_t, probs)
-            per_horizon[threshold_days]['fold_metrics'].append(scores)
-            per_horizon[threshold_days]['fold_curve_data'].append({
-                **shared_curves, 'pr_curve': pr_curve, 'roc_curve': roc_curve_data,
-            })
-            per_horizon[threshold_days]['y_true'].append(labels_t)
-            per_horizon[threshold_days]['y_probs'].append(probs)
-            horizon_prefix = os.path.join(horizon_dirs[threshold_days], f'fold_{fold}')
-            _plot_pr_curve(pr_curve, f'{horizon_prefix}_pr.png')
-            _plot_roc_curve(roc_curve_data, f'{horizon_prefix}_roc.png')
-            fold_cm = _confusion_matrix_counts(labels_t, _predictions_from_probs(probs))
-            _save_confusion_matrix_plot(
-                fold_cm, f'{horizon_prefix}_confusion_matrix.png',
-                title=(
-                    f'{threshold_days}d fold {fold} validation confusion matrix '
-                    f'(threshold={DECISION_THRESHOLD})'
-                ),
-            )
-            tprint(
-                f"  {threshold_days}d: F1={scores['f1']:.3f} | Recall={scores['recall']:.3f} | "
-                f"AP={scores['average_precision']:.3f} | AUC={scores['auc']:.3f} "
-                f"(baseline AP={scores['prevalence']:.3f}) | mean prob={float(probs.mean()):.3f}"
-            )
-        crossed = float(np.mean(threshold_probs[:, 0] > threshold_probs[:, -1]))
-        tprint(
-            f'  val rows with P({THRESHOLDS_DAYS[0]}d) > P({THRESHOLDS_DAYS[-1]}d): '
-            f'{crossed:.1%}'
+    def score(alpha, gamma, lr, l2):
+        token = _setting_token(True, alpha, gamma, lr, l2)
+        model, _eval_rows, val_loss = _logged_stage(
+            'val', 'sweep', token, alpha, gamma, lr, l2, train_idx, val_idx, hp_epochs,
         )
-        del model, train_loader, val_loader, optimizer
+        # The refit starts over. These weights must not be kept.
+        del model
+        return val_loss
 
-    shared_paths = _save_cumulative_loss_curve(
-        per_horizon[THRESHOLDS_DAYS[0]]['fold_curve_data'], str(output_dir), K,
+    winner, tried = select_hparams(
+        iter_hparams(alphas, gammas, lrs, l2s, True), score,
     )
-    shared_paths_acc = _save_cumulative_accuracy_curve(
-        per_horizon[THRESHOLDS_DAYS[0]]['fold_curve_data'], str(output_dir), K,
+    tprint(
+        f"Winner alpha={winner['alpha']} gamma={winner['gamma']} lr={winner['lr']} "
+        f"l2={winner['l2']} val_loss={winner['val_loss']}"
     )
-    tprint(f'\nSaved cumulative loss (train): {shared_paths["train_path"]}')
-    tprint(f'Saved cumulative loss (val):   {shared_paths["val_path"]}')
-    tprint(f'Saved cumulative acc (train):  {shared_paths_acc["train_path"]}')
-    tprint(f'Saved cumulative acc (val):    {shared_paths_acc["val_path"]}')
+    fit_idx = np.concatenate([train_idx, val_idx])
+    refit_token = 'refit_' + _setting_token(
+        True, winner['alpha'], winner['gamma'], winner['lr'], winner['l2'],
+    )
+    model, test_rows, _test_loss = _logged_stage(
+        'test', 'refit', refit_token,
+        winner['alpha'], winner['gamma'], winner['lr'], winner['l2'],
+        fit_idx, test_idx, train_epochs,
+    )
+    test_metrics = _write_horizon_plots(
+        model, test_rows, test_idx, labels, horizon_dirs, refit_token, device,
+    )
+    del model
 
-    for threshold_days in THRESHOLDS_DAYS:
-        bundle = per_horizon[threshold_days]
-        fold_metrics = bundle['fold_metrics']
-        fold_curve_data = bundle['fold_curve_data']
-        avg = {name: float(np.nanmean([m[name] for m in fold_metrics])) for name in METRIC_NAMES}
-        std = {name: float(np.nanstd([m[name] for m in fold_metrics])) for name in METRIC_NAMES}
-        horizon_dir = str(horizon_dirs[threshold_days])
-        fold_probabilities, fold_probabilities_path = _save_fold_probabilities(
-            bundle['y_true'], bundle['y_probs'],
-            [fd['pr_curve'] for fd in fold_curve_data],
-            [fd['roc_curve'] for fd in fold_curve_data],
-            horizon_dir, K,
-        )
-        y_folds = fold_probabilities['y_true_folds']
-        p_folds = fold_probabilities['y_score_folds']
-        cumulative_curves = {
-            'loss': shared_paths,
-            'accuracy': shared_paths_acc,
-            'roc': _save_cumulative_roc_added(y_folds, p_folds, horizon_dir, K),
-            'pr': _save_cumulative_pr_added(y_folds, p_folds, horizon_dir, K),
-        }
-        cumulative_curves['confusion_matrix'] = _save_cumulative_confusion_matrix(
-            y_folds, p_folds, horizon_dir, cumulative_curves['pr']['threshold'],
-        )
+    loss_name = f"Focal (alpha={winner['alpha']}, gamma={winner['gamma']})"
+    for threshold_days, scores in test_metrics.items():
         path = output_dir / f'results_{threshold_days}d_focal_transformer.pkl'
         with path.open('wb') as handle:
             pickle.dump(
                 {
-                    'avg': avg,
-                    'std': std,
-                    'fold_metrics': fold_metrics,
-                    'fold_curve_data': fold_curve_data,
-                    'cumulative_curves': cumulative_curves,
-                    'fold_probabilities': fold_probabilities,
-                    'curve_output_dir': horizon_dir,
-                    'loss_type': LOSS_NAME,
-                    'alpha': FOCAL_ALPHA,
-                    'gamma': FOCAL_GAMMA,
+                    'selection': tried,
+                    'winner': winner,
+                    'test_metrics': scores,
+                    'hp_epochs': hp_epochs,
+                    'train_epochs': train_epochs,
+                    'loss_type': loss_name,
+                    'alpha': winner['alpha'],
+                    'gamma': winner['gamma'],
+                    'lr': winner['lr'],
+                    'l2': winner['l2'],
                     'thresholds': list(THRESHOLDS_DAYS),
+                    'curve_output_dir': str(horizon_dirs[threshold_days]),
                 },
                 handle,
             )
-        tprint(f'\n{threshold_days}d average metrics (shared model)')
+        tprint(f'\n{threshold_days}d test metrics')
         for name in METRIC_NAMES:
-            tprint(f'  {name:18s}: {avg[name]:.4f} ± {std[name]:.4f}')
+            tprint(f'  {name:18s}: {scores[name]:.4f}')
         tprint(f'Saved: {path}')
-        tprint(f'Saved cumulative ROC: {cumulative_curves["roc"]["path"]}')
-        tprint(f'Saved cumulative PR:  {cumulative_curves["pr"]["path"]}')
-        tprint(f'Saved cumulative CM:  {cumulative_curves["confusion_matrix"]["path"]}')
-        tprint(f'Saved fold probs:     {fold_probabilities_path}')
     tprint(f'Saved curves: {output_dir}/')
 
 
@@ -752,8 +936,23 @@ def main():
         default=str(RESULTS_DIR.parent / 'results_transformerclassifier'),
         help='Folder for pickles and plots. Horizon subfolders are created inside it.',
     )
+    parser.add_argument('--alpha', type=float, nargs='+', required=True, help='Focal alpha values to try')
+    parser.add_argument('--gamma', type=float, nargs='+', required=True, help='Focal gamma values to try')
+    parser.add_argument('--lr', type=float, nargs='+', required=True, help='Learning rates to try')
+    parser.add_argument(
+        '--l2', type=float, nargs='+', required=True,
+        help='Adam weight decay on every parameter.',
+    )
+    parser.add_argument('--folds', type=int, default=5, help='Baby groups. The rest after train and val are test')
+    parser.add_argument('--train-folds', type=int, default=3)
+    parser.add_argument('--val-folds', type=int, default=1)
+    parser.add_argument('--hp-epochs', type=int, default=10, help='Epochs for each hyperparameter candidate')
+    parser.add_argument('--train-epochs', type=int, default=50, help='Epochs for the refit on train+val')
     args = parser.parse_args()
-    train(args.output_dir)
+    train(
+        args.output_dir, args.alpha, args.gamma, args.lr, args.l2,
+        args.folds, args.train_folds, args.val_folds, args.hp_epochs, args.train_epochs,
+    )
 
 
 if __name__ == '__main__':

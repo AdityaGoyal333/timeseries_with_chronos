@@ -93,3 +93,5 @@ dependencies:
       - stack-data==0.6.3
       - thriftpy2==0.7.0
       - huggingface_hub==0.36.2
+      # pip, not conda: a conda-forge wandb line would re-solve the env and can move PyTorch
+      - wandb==0.31.0

@@ -11,38 +11,40 @@ stream_error  = True
 # Default (no --sites): labeled train + labeled eval. Needs labeled caches.
 # --sites adds unlabeled site caches to train; eval stays labeled.
 # --no-labeled: unlabeled train only (requires --sites); eval stays labeled.
+# Labelled sweeps add --l2 0.001 0.005 0.01. That is Adam weight decay on every parameter.
+# Site lines stay one number per flag, including one --l2 0.001. A list there is rejected.
 
 
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --multi-threshold
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode fine_grained --multi-threshold
-shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head concat --multi-threshold
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --multi-threshold --alpha 0.90   --gamma 2 4 5  --lr 0.0006 --l2 0.0001 0.00003 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode fine_grained --multi-threshold --alpha 0.90  --gamma  2 4 5 --lr  0.0006 --l2 0.0001 0.00003 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head concat --multi-threshold --alpha 0.95  --gamma 5 --lr 0.0006 --l2 0.0001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 100
 
 # labeled-only seasonal / fine_grained / concat
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode fine_grained
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head concat
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --alpha 0.60 0.70 0.80 0.90 --gamma 0 0.5 1 2 3 5 --lr 0.0003 0.0006 0.001 --l2 0.001 0.005 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode fine_grained --alpha 0.60 0.70 0.80 0.90 --gamma 0 0.5 1 2 3 5 --lr 0.0003 0.0006 0.001 --l2 0.001 0.005 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head concat --alpha 0.60 0.70 0.80 0.90 --gamma 0 0.5 1 2 3 5 --lr 0.0003 0.0006 0.001 --l2 0.001 0.005 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
 
 
-# labeled + several unlabeled sites
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --sites site_1 site_2 site_3
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --sites site_1 site_2 site_4
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --sites site_2 site_3 site_4
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --sites site_1 site_3 site_4
+# labeled + several unlabeled sites. One alpha, one gamma, one lr, one l2.
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --sites site_1 site_2 site_3 --alpha 0.95 --gamma 2.0 --lr 0.0006 --l2 0.001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --sites site_1 site_2 site_4 --alpha 0.95 --gamma 2.0 --lr 0.0006 --l2 0.001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --sites site_2 site_3 site_4 --alpha 0.95 --gamma 2.0 --lr 0.0006 --l2 0.001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --sites site_1 site_3 site_4 --alpha 0.95 --gamma 2.0 --lr 0.0006 --l2 0.001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
 
 
-# unlabeled train only (eval still labeled)
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --no-labeled --sites site_1 site_2 site_3
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --no-labeled --sites site_1 site_2 site_4
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --no-labeled --sites site_2 site_3 site_4
-#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --no-labeled --sites site_1 site_3 site_4
+# unlabeled train only (eval still labeled). One alpha, one gamma, one lr, one l2.
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --no-labeled --sites site_1 site_2 site_3 --alpha 0.95 --gamma 2.0 --lr 0.0006 --l2 0.001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --no-labeled --sites site_1 site_2 site_4 --alpha 0.95 --gamma 2.0 --lr 0.0006 --l2 0.001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --no-labeled --sites site_2 site_3 site_4 --alpha 0.95 --gamma 2.0 --lr 0.0006 --l2 0.001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/main.py classify --head singular --mode seasonal --no-labeled --sites site_1 site_3 site_4 --alpha 0.95 --gamma 2.0 --lr 0.0006 --l2 0.001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
 
 
 
-container_image =  osdf:///chtc/staging/a/agoyal33/chronos4.sif 
+container_image =  osdf:///chtc/staging/a/agoyal33/chronos5.sif 
 
 gpus_maximum_capability = 9.0
 should_transfer_files = YES
-transfer_input_files = /home/agoyal33/timeseries_with_chronos, osdf:///chtc/staging/a/agoyal33/death_gap_results_updated.parquet 
+transfer_input_files = /home/agoyal33/timeseries_with_chronos, /home/agoyal33/timeseries_with_chronos/.env, osdf:///chtc/staging/a/agoyal33/death_gap_results_updated.parquet 
 
 
 transfer_output_files = timeseries_with_chronos/results

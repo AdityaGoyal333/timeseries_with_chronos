@@ -23,6 +23,9 @@ Commands
       (eval stays labeled). Concat ignores --mode.
       --multi-threshold trains ONE MLP for all THRESHOLDS_DAYS (one-hot
       threshold code appended to each embedding). Labelled only.
+      Labelled runs sweep --alpha x --gamma x --lr x --l2 on train babies for
+      --hp-epochs, refit the winner on train+val for --train-epochs, and
+      score the remaining folds once. Folds are baby groups.
 
 Outputs (via callees; paths from repo root via __file__, not cwd)
 --------------------------------------------------------
@@ -380,7 +383,7 @@ def _prepare_threshold(head, binning_mode, threshold_days, roster_path, pickle_d
     )
 
 
-def _classify_multi_threshold(head, binning_mode, use_focal_loss, gamma, loss_name, suffix):
+def _classify_multi_threshold(head, binning_mode, use_focal_loss, loss_name, suffix, sweep):
     """Join labels for every threshold, then train ONE MLP for all of them (labelled only)."""
     embeddings, baby_ids, window_ends, labels_by_threshold = None, None, None, {}
     for threshold_days in THRESHOLDS_DAYS:
@@ -400,13 +403,13 @@ def _classify_multi_threshold(head, binning_mode, use_focal_loss, gamma, loss_na
         labels_by_threshold,
         baby_ids,
         use_focal_loss=use_focal_loss,
-        gamma=gamma,
         loss_name=loss_name,
         output_suffix=suffix,
+        **sweep,
     )
 
 
-def run_classify(head, binning_mode, use_focal_loss, gamma, include_labeled=True, sites=None, multi_threshold=False):
+def run_classify(head, binning_mode, use_focal_loss, include_labeled=True, sites=None, multi_threshold=False, sweep=None):
     """Steps 4–5: join Step 2 labels to cache(s), then MLP.
 
     Eval is always labeled. Train is labeled and/or unlabeled sites.
@@ -423,8 +426,9 @@ def run_classify(head, binning_mode, use_focal_loss, gamma, include_labeled=True
         if not roster.exists():
             raise FileNotFoundError(f"Missing {roster}. Run train --source {site} first.")
 
-    loss_name = f"Focal Loss (γ={gamma})" if use_focal_loss else "Cross-Entropy"
+    loss_name = "Focal Loss" if use_focal_loss else "Cross-Entropy"
     suffix = output_suffix(binning_mode, head) + classify_mix_suffix(include_labeled, sites)
+    sweep = dict(sweep or {})
 
     tprint("\n" + "=" * 100)
     tprint(
@@ -434,7 +438,7 @@ def run_classify(head, binning_mode, use_focal_loss, gamma, include_labeled=True
     tprint("=" * 100 + "\n")
 
     if multi_threshold:
-        _classify_multi_threshold(head, binning_mode, use_focal_loss, gamma, loss_name, suffix)
+        _classify_multi_threshold(head, binning_mode, use_focal_loss, loss_name, suffix, sweep)
     else:
         for threshold_days in THRESHOLDS_DAYS:
             lab_emb, lab_y, lab_baby, _, _ = _prepare_threshold(
@@ -460,10 +464,10 @@ def run_classify(head, binning_mode, use_focal_loss, gamma, include_labeled=True
                 lab_y,
                 baby_ids=lab_baby,
                 use_focal_loss=use_focal_loss,
-                gamma=gamma,
                 loss_name=loss_name,
                 binning_mode=binning_mode or 'seasonal',
                 output_suffix=suffix,
+                **sweep,
                 unlabeled={
                     'embeddings': un_emb,
                     'labels': un_y,
@@ -493,7 +497,18 @@ if __name__ == "__main__":
     p_cls = sub.add_parser('classify', help='Steps 4–5: join labels to cache(s), MLP')
     p_cls.add_argument('--head', required=True, choices=HEAD_CHOICES)
     p_cls.add_argument('--mode', choices=BINNING_CHOICES, default=None)
-    p_cls.add_argument('--gamma', type=float, default=2.0)
+    p_cls.add_argument('--alpha', type=float, nargs='+', default=None, help='Focal alpha values to try')
+    p_cls.add_argument('--gamma', type=float, nargs='+', default=None, help='Focal gamma values to try')
+    p_cls.add_argument('--lr', type=float, nargs='+', required=True, help='Learning rates to try')
+    p_cls.add_argument(
+        '--l2', type=float, nargs='+', required=True,
+        help='Adam weight decay. L2 on every parameter. One value on site jobs, a list on labelled sweeps.',
+    )
+    p_cls.add_argument('--folds', type=int, default=5, help='Baby groups. The rest after train and val are test')
+    p_cls.add_argument('--train-folds', type=int, default=3)
+    p_cls.add_argument('--val-folds', type=int, default=1)
+    p_cls.add_argument('--hp-epochs', type=int, default=10, help='Epochs for each hyperparameter candidate')
+    p_cls.add_argument('--train-epochs', type=int, default=50, help='Epochs for the refit on train+val')
     p_cls.add_argument('--ce', action='store_true', help='Use cross-entropy instead of focal loss')
     p_cls.add_argument(
         '--sites', nargs='*', default=[], choices=SITE_CHOICES,
@@ -522,12 +537,29 @@ if __name__ == "__main__":
             parser.error('classify --no-labeled requires --sites')
         if args.multi_threshold and (sites or not include_labeled):
             parser.error('classify --multi-threshold is labelled-only (no --sites / --no-labeled)')
+        use_focal_loss = not args.ce
+        if use_focal_loss and not args.alpha:
+            parser.error('classify focal loss needs --alpha')
+        if use_focal_loss and not args.gamma:
+            parser.error('classify focal loss needs --gamma')
+        if args.ce and args.alpha:
+            parser.error('classify --ce does not take --alpha')
         run_classify(
             head=args.head,
             binning_mode=args.mode,
-            use_focal_loss=not args.ce,
-            gamma=args.gamma,
+            use_focal_loss=use_focal_loss,
             include_labeled=include_labeled,
             sites=sites,
             multi_threshold=args.multi_threshold,
+            sweep={
+                'alphas': args.alpha,
+                'gammas': args.gamma,
+                'lrs': args.lr,
+                'l2s': args.l2,
+                'n_folds': args.folds,
+                'n_train_folds': args.train_folds,
+                'n_val_folds': args.val_folds,
+                'hp_epochs': args.hp_epochs,
+                'train_epochs': args.train_epochs,
+            },
         )

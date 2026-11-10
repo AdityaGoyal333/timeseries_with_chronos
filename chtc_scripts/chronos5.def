@@ -1,0 +1,13 @@
+Bootstrap: localimage
+# Basename only. The execute node has no /staging mount; HTCondor places
+# the transferred image in the job directory as chronos4.sif.
+From: chronos4.sif
+
+# Layer wandb onto chronos4. Do not conda-create a new env here:
+# a fresh solve can move PyTorch off the 2.5.0+cu121 stack the jobs already use.
+%post
+    export PATH="/opt/conda/envs/chronos/bin:$PATH"
+    pip install --no-cache-dir wandb==0.31.0
+
+%environment
+    export PATH="/opt/conda/envs/chronos/bin:/opt/conda/bin:$PATH"

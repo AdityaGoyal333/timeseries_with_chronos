@@ -114,7 +114,18 @@ def main():
     )
     parser.add_argument('--head', required=True, choices=HEAD_CHOICES)
     parser.add_argument('--mode', choices=BINNING_CHOICES, default=None)
-    parser.add_argument('--gamma', type=float, default=2.0)
+    parser.add_argument('--alpha', type=float, nargs='+', default=None, help='Focal alpha values to try')
+    parser.add_argument('--gamma', type=float, nargs='+', default=None, help='Focal gamma values to try')
+    parser.add_argument('--lr', type=float, nargs='+', required=True, help='Learning rates to try')
+    parser.add_argument(
+        '--l2', type=float, nargs='+', required=True,
+        help='Adam weight decay. L2 on every parameter.',
+    )
+    parser.add_argument('--folds', type=int, default=5)
+    parser.add_argument('--train-folds', type=int, default=3)
+    parser.add_argument('--val-folds', type=int, default=1)
+    parser.add_argument('--hp-epochs', type=int, default=10)
+    parser.add_argument('--train-epochs', type=int, default=50)
     parser.add_argument('--ce', action='store_true', help='Cross-entropy instead of focal loss')
     parser.add_argument(
         '--multi-threshold', action='store_true',
@@ -127,7 +138,13 @@ def main():
         parser.error('--multi-threshold uses focal loss (no --ce)')
 
     use_focal = not args.ce
-    loss_name = f"Focal Loss (γ={args.gamma})" if use_focal else 'Cross-Entropy'
+    if use_focal and not args.alpha:
+        parser.error('--alpha is required unless --ce')
+    if use_focal and not args.gamma:
+        parser.error('--gamma is required unless --ce')
+    if args.ce and args.alpha:
+        parser.error('--ce does not take --alpha')
+    loss_name = 'Focal Loss' if use_focal else 'Cross-Entropy'
     tprint('\n' + '=' * 100)
     tprint(
         f"  CLASSIFY NPY  head={args.head}  mode={args.mode or 'n/a'}  {loss_name}  "
@@ -138,10 +155,20 @@ def main():
         head=args.head,
         binning_mode=args.mode,
         use_focal_loss=use_focal,
-        gamma=args.gamma,
         include_labeled=True,
         sites=[],
         multi_threshold=args.multi_threshold,
+        sweep={
+            'alphas': args.alpha,
+            'gammas': args.gamma,
+            'lrs': args.lr,
+            'l2s': args.l2,
+            'n_folds': args.folds,
+            'n_train_folds': args.train_folds,
+            'n_val_folds': args.val_folds,
+            'hp_epochs': args.hp_epochs,
+            'train_epochs': args.train_epochs,
+        },
     )
 
 

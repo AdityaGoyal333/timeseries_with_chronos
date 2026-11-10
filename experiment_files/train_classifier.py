@@ -1,19 +1,18 @@
-"""Step 5: k-fold MLP on Chronos embeddings (no Chronos in this module).
+"""Step 5: MLP on Chronos embeddings (no Chronos in this module).
 
 Pipeline role
 -------------
 Takes labeled (and optional unlabeled) embeddings from Step 4. Eval is
 always labeled. Unlabeled died-file NaNs are gapped per epoch / batch fill.
 
-Writes per-fold and pooled curves plus
-results_{N}d_{focal|ce}[suffix].pkl.
+Labelled runs (no unlabeled sites) select on train/val babies, refit on
+train+val, and score test babies once. The gap path stays k-fold.
 
 Called from main.classify via train_and_save_results. Artifact suffix
 comes from classify (seasonal='', FG=_fine_grained, concat=_concat, mix).
 
-classify --multi-threshold calls train_and_save_results_multi_threshold
-instead: ONE model per fold for every threshold, input = embedding plus a
-one-hot threshold code, val scored per threshold. Labelled only.
+classify --multi-threshold calls train_and_save_results_multi_threshold:
+ONE model, input = embedding plus a one-hot threshold code. Labelled only.
 
 Outputs
 -------
@@ -21,10 +20,14 @@ Outputs
   results/results_{N}d_{focal|ce}[suffix].pkl
   results/training_curves_{focal|ce}[suffix]_multi/{N}d/   (--multi-threshold)
   results/results_{N}d_{focal|ce}[suffix]_multi.pkl        (--multi-threshold)
+  {curve_dir}/{N}d/class_curves/                           (labelled holdout only)
 """
 
+import itertools
 import os
 import pickle as pl
+import time
+import traceback
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -50,6 +53,38 @@ import math
 from torch.utils.data import Sampler
 
 from log_utils import tprint
+
+def _load_env_file():
+    """Read the repo-root .env. The CHTC image has no python-dotenv, so load_dotenv never set the key."""
+    if os.environ.get('WANDB_API_KEY'):
+        return
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.env'),
+        os.path.join(os.getcwd(), '.env'),
+    ]
+    path = next((item for item in candidates if os.path.isfile(item)), None)
+    if path is None:
+        tprint('wandb off: .env not found next to the repo or in the job directory')
+        return
+    with open(path) as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, value = line.split('=', 1)
+            key = key.strip()
+            if key.startswith('export '):
+                key = key[len('export '):].strip()
+            if not key or key in os.environ:
+                continue
+            os.environ[key] = value.strip().strip('"').strip("'")
+    if os.environ.get('WANDB_API_KEY'):
+        tprint(f'wandb: read WANDB_API_KEY from {path}')
+    else:
+        tprint(f'wandb off: {path} has no WANDB_API_KEY')
+
+
+_load_env_file()
 
 from constants import (
     BINNING_FINE_GRAINED,
@@ -348,6 +383,7 @@ class GapEpochLoader:
             tprint(f"  epoch {self._epoch} gaps: none")
             return
         hours = np.concatenate(gap_chunks) / US_PER_SECOND / 3600.0
+        _wandb_log_gap(self.fold if self.fold is not None else 0, self._epoch, hours)
         qs = np.percentile(hours, [0, 25, 50, 75, 100])
         tprint(
             f"  epoch {self._epoch} gaps (hours): n={hours.size} "
@@ -430,21 +466,73 @@ class GapEpochLoader:
 
 
 
-def _focal_alpha(labels):
-    """torchvision focal loss: positives get alpha, negatives get (1 - alpha).
+def _require_focal_alpha(alpha):
+    """Focal alpha is a CLI value. A hidden 0.95 would not be one of the swept numbers."""
+    if alpha is None:
+        raise ValueError('focal loss needs alpha from --alpha')
+    return float(alpha)
 
-    Set alpha = fraction of negatives so the rare positive class is up-weighted.
+
+def _batch_loss(logits, labels, use_focal_loss, alpha, gamma, reduction='mean'):
+    """Focal or BCE-with-logits. reduction='none' keeps one value per row.
+
+    The class curves need that row value. The training loss stays the mean.
     """
-    return 0.95
-
-
-def _batch_loss(logits, labels, use_focal_loss, alpha, gamma):
-    """Mean focal or BCE-with-logits over the batch (shared train/eval path)."""
     if use_focal_loss:
         return sigmoid_focal_loss(
-            logits, labels, alpha=alpha, gamma=gamma, reduction='mean'
+            logits, labels, alpha=alpha, gamma=gamma, reduction=reduction
         )
-    return nn.functional.binary_cross_entropy_with_logits(logits, labels)
+    return nn.functional.binary_cross_entropy_with_logits(logits, labels, reduction=reduction)
+
+
+def _chart_step(class_n, class_loss_sum, class_correct):
+    """Scalars for one train-chart epoch. The rows themselves are not kept.
+
+    The day key is 0 on purpose. These sums already mix every horizon the
+    training batch contained, and the train chart draws one line across horizons.
+    """
+    by_class = {}
+    total_n = 0
+    total_loss = 0.0
+    total_correct = 0
+    for class_id in (0, 1):
+        n = int(class_n[class_id])
+        total_n += n
+        total_loss += float(class_loss_sum[class_id])
+        total_correct += int(class_correct[class_id])
+        if n == 0:
+            by_class[class_id] = {'n': 0, 'loss': None, 'accuracy': None}
+        else:
+            by_class[class_id] = {
+                'n': n,
+                'loss': float(class_loss_sum[class_id]) / n,
+                'accuracy': int(class_correct[class_id]) / n,
+            }
+    if total_n == 0:
+        pooled = {'n': 0, 'loss': None, 'accuracy': None}
+    else:
+        pooled = {
+            'n': total_n,
+            'loss': total_loss / total_n,
+            'accuracy': total_correct / total_n,
+        }
+    # Same shape as _strip_epoch and one entry of _pooled_by_horizon.
+    return {0: by_class}, {0: pooled}
+
+
+def _tally_class(per_row, labels, pred, class_n, class_loss_sum, class_correct):
+    """Add one training batch into the class sums. Nothing is appended."""
+    per_row = per_row.detach().reshape(-1).float()
+    labels = labels.detach().reshape(-1).long()
+    pred = pred.detach().reshape(-1).long()
+    for class_id in (0, 1):
+        mask = labels == class_id
+        n = int(mask.sum().item())
+        class_n[class_id] += n
+        if n == 0:
+            continue
+        class_loss_sum[class_id] += float(per_row[mask].sum().item())
+        class_correct[class_id] += int((pred[mask] == class_id).sum().item())
 
 
 def _run_epoch(
@@ -456,8 +544,14 @@ def _run_epoch(
     alpha=None,
     gamma=None,
     interval_losses=None,
+    chart=None,
 ):
-    """Train if optimizer is given, else evaluate loss only."""
+    """Train if optimizer is given, else evaluate loss only.
+
+    chart, when passed on a training call, receives this forward's class sums.
+    A second pass would score the raw rows after the weights have moved, and
+    would drop the copies the sampler actually trained on.
+    """
     training = optimizer is not None
     model.train() if training else model.eval()
 
@@ -465,13 +559,25 @@ def _run_epoch(
     total_samples = 0
 
     interval_loss = 0.0
+    class_n = [0, 0]
+    class_loss_sum = [0.0, 0.0]
+    class_correct = [0, 0]
 
     with torch.set_grad_enabled(training):
         for batch_idx, (embs, labels) in enumerate(loader, start=1):
             embs, labels = embs.to(device), labels.to(device)
             batch_size = labels.size(0)
             logits = model(embs)
-            loss = _batch_loss(logits, labels, use_focal_loss, alpha, gamma)
+            # One reduction. The chart reads these terms; backward reads their mean.
+            if chart is not None and training:
+                per_row = _batch_loss(
+                    logits, labels, use_focal_loss, alpha, gamma, reduction='none',
+                )
+                loss = per_row.mean()
+                pred = (torch.sigmoid(logits.detach()) >= 0.5).long()
+                _tally_class(per_row, labels, pred, class_n, class_loss_sum, class_correct)
+            else:
+                loss = _batch_loss(logits, labels, use_focal_loss, alpha, gamma)
 
             if training:
                 optimizer.zero_grad()
@@ -493,6 +599,11 @@ def _run_epoch(
 
     if training and interval_losses is not None and remaining_batches > 0:
         interval_losses.append(interval_loss / remaining_batches)
+
+    if chart is not None and training:
+        by_class, pooled = _chart_step(class_n, class_loss_sum, class_correct)
+        chart['by_class'] = by_class
+        chart['pooled'] = pooled
 
     return total_loss / max(total_samples, 1)
 
@@ -1025,6 +1136,7 @@ def k_fold_cv(
     unlabeled=None,
     include_labeled=True,
     threshold_us=None,
+    l2=0.0,
 ):
     """Grouped k-fold MLP. Split is labeled babies only; unlabeled never in val.
 
@@ -1056,8 +1168,8 @@ def k_fold_cv(
         gap_sampler = get_gap_sampler()
         tprint(f'Gap sampler: {DEATH_GAP_PATH}')
 
-    if use_focal_loss and alpha is None:
-        alpha = _focal_alpha(lab_y)
+    if use_focal_loss:
+        alpha = _require_focal_alpha(alpha)
 
     loss_name = f'Focal (alpha={alpha:.3f}, gamma={gamma})' if use_focal_loss else 'BCE'
     pos_rate = lab_y.mean()
@@ -1090,179 +1202,1299 @@ def k_fold_cv(
     fold_metrics, fold_curve_data = [], []
     fold_y_true, fold_y_probs = [], []
 
-    # One model per fold; val metrics use the last epoch's weights.
-    for fold, (train_idx, val_idx) in enumerate(split_iter):
-        if include_labeled:
-            train_babies = set(lab_baby[train_idx])
-            val_babies = set(lab_baby[val_idx])
-            overlap = train_babies & val_babies
-            assert not overlap, f"Fold {fold + 1}: {len(overlap)} babies in both train and val"
-            val_mat, val_y = lab_mat[val_idx], lab_y[val_idx]
-            if has_unlab:
-                train_mat, gap_spec = _append_unlabeled(lab_mat[train_idx], lab_y[train_idx], un)
+    _wandb_open(
+        output_dir or 'kfold', 'kfold', _setting_token(use_focal_loss, alpha, gamma, lr, l2),
+        _wandb_config(alpha, gamma, lr, l2, use_focal_loss, None, positive_copies, train_epochs=epochs),
+        n_folds=k,
+    )
+    try:
+        # One model per fold; val metrics use the last epoch's weights.
+        for fold, (train_idx, val_idx) in enumerate(split_iter):
+            if include_labeled:
+                train_babies = set(lab_baby[train_idx])
+                val_babies = set(lab_baby[val_idx])
+                overlap = train_babies & val_babies
+                assert not overlap, f"Fold {fold + 1}: {len(overlap)} babies in both train and val"
+                val_mat, val_y = lab_mat[val_idx], lab_y[val_idx]
+                if has_unlab:
+                    train_mat, gap_spec = _append_unlabeled(lab_mat[train_idx], lab_y[train_idx], un)
+                    train_y = None
+                else:
+                    train_mat = lab_mat[train_idx]
+                    train_y = lab_y[train_idx]
+                    gap_spec = None
+            else:
+                train_mat = un['mat']
                 train_y = None
-            else:
-                train_mat = lab_mat[train_idx]
-                train_y = lab_y[train_idx]
-                gap_spec = None
-        else:
-            train_mat = un['mat']
-            train_y = None
-            gap_spec = (un['y'], un['unknown'], un['we'], un['dt'])
-            val_mat, val_y = lab_mat, lab_y
+                gap_spec = (un['y'], un['unknown'], un['we'], un['dt'])
+                val_mat, val_y = lab_mat, lab_y
 
-        if gap_spec is None:
-            # Ratio is the positive share of this fixed multiset, not a separate target.
-            batch_sampler = UniformClassBatchSampler(
-                labels=train_y,
-                batch_size=batch_size,
-                positive_copies=positive_copies,
-            )
-            tprint(
-                f"Fold {fold + 1}/{k}: positive copies {positive_copies:g} | "
-                f"batch positive ratio {batch_sampler.batch_positive_ratio:.4f}"
-            )
-            train_loader = DataLoader(
-                EmbeddingDataset(train_mat, train_y),
-                batch_sampler=batch_sampler,
-            )
-            train_pos_rate = train_y.mean()
-        else:
-            # Gap labels change every epoch, so that loader keeps its own ratio.
-            if include_labeled and batch_positive_ratio is None:
-                fold_rate = float(np.mean(lab_y[train_idx]))
-                fold_ratio = _twice_capped(fold_rate)
+            if gap_spec is None:
+                # Ratio is the positive share of this fixed multiset, not a separate target.
+                batch_sampler = UniformClassBatchSampler(
+                    labels=train_y,
+                    batch_size=batch_size,
+                    positive_copies=positive_copies,
+                )
                 tprint(
-                    f"Fold {fold + 1}/{k}: train positive rate {fold_rate:.4f} | "
-                    f"batch target {fold_ratio:.4f}"
+                    f"Fold {fold + 1}/{k}: positive copies {positive_copies:g} | "
+                    f"batch positive ratio {batch_sampler.batch_positive_ratio:.4f}"
                 )
+                train_loader = DataLoader(
+                    EmbeddingDataset(train_mat, train_y),
+                    batch_sampler=batch_sampler,
+                )
+                train_pos_rate = train_y.mean()
             else:
-                fold_ratio = batch_positive_ratio
-                tprint(f'Fold {fold + 1}/{k}...')
-            realized, unknown, we, dt = gap_spec
-            train_loader = GapEpochLoader(
-                train_mat, realized, unknown, we, dt,
-                threshold_us, batch_size, fold_ratio, gap_sampler,
-                log_dir=output_dir, fold=fold + 1,
+                # Gap labels change every epoch, so that loader keeps its own ratio.
+                if include_labeled and batch_positive_ratio is None:
+                    fold_rate = float(np.mean(lab_y[train_idx]))
+                    fold_ratio = _twice_capped(fold_rate)
+                    tprint(
+                        f"Fold {fold + 1}/{k}: train positive rate {fold_rate:.4f} | "
+                        f"batch target {fold_ratio:.4f}"
+                    )
+                else:
+                    fold_ratio = batch_positive_ratio
+                    tprint(f'Fold {fold + 1}/{k}...')
+                realized, unknown, we, dt = gap_spec
+                train_loader = GapEpochLoader(
+                    train_mat, realized, unknown, we, dt,
+                    threshold_us, batch_size, fold_ratio, gap_sampler,
+                    log_dir=output_dir, fold=fold + 1,
+                )
+                train_pos_rate = train_loader.first_pass_positive_rate()
+
+            val_loader = DataLoader(
+                EmbeddingDataset(val_mat, val_y), batch_size=batch_size
             )
-            train_pos_rate = train_loader.first_pass_positive_rate()
+            model = Classifier(dim, positive_ratio=train_pos_rate).to(device)
+            # weight_decay adds λw to the gradient: L2 on every parameter.
+            optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=l2)
 
-        val_loader = DataLoader(
-            EmbeddingDataset(val_mat, val_y), batch_size=batch_size
-        )
-        model = Classifier(dim, positive_ratio=train_pos_rate).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+            train_losses, val_losses, val_epochs = [], [], []
+            train_accs, val_accs = [], []
+            train_interval_losses = []
+            interval_seen = 0
 
-        train_losses, val_losses, val_epochs = [], [], []
-        train_accs, val_accs = [], []
-        train_interval_losses = []
-
-        # Val loss is sampled every 5 epochs to keep the inner loop cheap.
-        for epoch in range(1, epochs + 1):
-            if isinstance(train_loader, GapEpochLoader):
-                train_loader.log_diagnostics = True
-                train_loss = _run_epoch(
-                    model, train_loader, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses,
+            # Val loss is sampled every 5 epochs to keep the inner loop cheap.
+            for epoch in range(1, epochs + 1):
+                if isinstance(train_loader, GapEpochLoader):
+                    train_loader.log_diagnostics = True
+                    train_loss = _run_epoch(
+                        model, train_loader, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses,
+                    )
+                    train_loader.log_diagnostics = False
+                    # Gap labels are redrawn on each pass; that loader is unchanged.
+                    train_eval = _evaluate(model, train_loader, device)
+                else:
+                    # One sampler pass. A second pass would reshuffle and score different rows.
+                    epoch_batches = list(train_loader)
+                    train_loss = _run_epoch(
+                        model, epoch_batches, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses,
+                    )
+                    train_eval = _evaluate(model, epoch_batches, device)
+                train_losses.append(train_loss)
+                train_accs.append(train_eval['accuracy'])
+                # Fold number is in the key so later folds do not reuse this fold's epoch step.
+                _wandb_log_intervals(
+                    f'fold_{fold + 1}/train/interval_loss', train_interval_losses[interval_seen:],
                 )
-                train_loader.log_diagnostics = False
-                # Gap labels are redrawn on each pass; that loader is unchanged.
-                train_eval = _evaluate(model, train_loader, device)
-            else:
-                # One sampler pass. A second pass would reshuffle and score different rows.
-                epoch_batches = list(train_loader)
-                train_loss = _run_epoch(
-                    model, epoch_batches, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses,
-                )
-                train_eval = _evaluate(model, epoch_batches, device)
-            train_losses.append(train_loss)
-            train_accs.append(train_eval['accuracy'])
+                interval_seen = len(train_interval_losses)
+                _wandb_log({
+                    'epoch': epoch,
+                    f'fold_{fold + 1}/train/loss': train_loss,
+                    f'fold_{fold + 1}/train/accuracy': train_eval['accuracy'],
+                }, step=epoch)
 
-            if epoch % 5 == 0:
-                val_loss = _run_epoch(model, val_loader, device, None, use_focal_loss, alpha, gamma)
-                val_eval = _evaluate(model, val_loader, device)
-                val_losses.append(val_loss)
-                val_accs.append(val_eval['accuracy'])
-                val_epochs.append(epoch)
+                if epoch % 5 == 0:
+                    val_loss = _run_epoch(model, val_loader, device, None, use_focal_loss, alpha, gamma)
+                    val_eval = _evaluate(model, val_loader, device)
+                    val_losses.append(val_loss)
+                    val_accs.append(val_eval['accuracy'])
+                    val_epochs.append(epoch)
+                    _wandb_log({
+                        'epoch': epoch,
+                        f'fold_{fold + 1}/val/loss': val_loss,
+                        f'fold_{fold + 1}/val/accuracy': val_eval['accuracy'],
+                    }, step=epoch)
 
-        # One full val pass after training (final epoch weights). Same labels/probs as metrics.
-        val_result = _evaluate(model, val_loader, device)
-        fold_y_true.append(val_result['labels'])
-        fold_y_probs.append(val_result['probs'])
-        metrics = {name: val_result[name] for name in ('accuracy', 'precision', 'recall', 'f1', 'auc', 'average_precision', 'prevalence')}
-        fold_metrics.append(metrics)
+            # One full val pass after training (final epoch weights). Same labels/probs as metrics.
+            val_result = _evaluate(model, val_loader, device)
+            fold_y_true.append(val_result['labels'])
+            fold_y_probs.append(val_result['probs'])
+            metrics = {name: val_result[name] for name in ('accuracy', 'precision', 'recall', 'f1', 'auc', 'average_precision', 'prevalence')}
+            fold_metrics.append(metrics)
 
-        val_preds = _predictions_from_probs(val_result['probs'])
-        fold_cm = _confusion_matrix_counts(val_result['labels'], val_preds)
+            val_preds = _predictions_from_probs(val_result['probs'])
+            fold_cm = _confusion_matrix_counts(val_result['labels'], val_preds)
 
-        pr_curve = _compute_pr_curve(val_result['labels'], val_result['probs'])
-        roc_curve_data = _compute_roc_curve(val_result['labels'], val_result['probs'])
+            pr_curve = _compute_pr_curve(val_result['labels'], val_result['probs'])
+            roc_curve_data = _compute_roc_curve(val_result['labels'], val_result['probs'])
 
-        curve_data = {
-            'train_losses': train_losses,
-            'train_accs': train_accs,
-            'train_interval_losses': train_interval_losses,
-            'val_losses': val_losses,
-            'val_accs': val_accs,
-            'val_epochs': val_epochs,
-            'pr_curve': pr_curve,
-            'roc_curve': roc_curve_data,
-        }
+            curve_data = {
+                'train_losses': train_losses,
+                'train_accs': train_accs,
+                'train_interval_losses': train_interval_losses,
+                'val_losses': val_losses,
+                'val_accs': val_accs,
+                'val_epochs': val_epochs,
+                'pr_curve': pr_curve,
+                'roc_curve': roc_curve_data,
+            }
 
 
-        if output_dir:
-            prefix = os.path.join(output_dir, f'fold_{fold + 1}')
-            _save_loss_curve(train_losses, val_losses, val_epochs, f'{prefix}_loss.png')
-            _save_interval_loss_curve(train_interval_losses, f'{prefix}_interval_loss.png')
-            _plot_pr_curve(pr_curve, f'{prefix}_pr.png')
-            _plot_roc_curve(roc_curve_data, f'{prefix}_roc.png')
-            _save_confusion_matrix_plot(fold_cm, f'{prefix}_confusion_matrix.png', title=f'Fold {fold + 1} validation confusion matrix (threshold={DECISION_THRESHOLD})')
+            if output_dir:
+                prefix = os.path.join(output_dir, f'fold_{fold + 1}')
+                _save_loss_curve(train_losses, val_losses, val_epochs, f'{prefix}_loss.png')
+                _save_interval_loss_curve(train_interval_losses, f'{prefix}_interval_loss.png')
+                _plot_pr_curve(pr_curve, f'{prefix}_pr.png')
+                _plot_roc_curve(roc_curve_data, f'{prefix}_roc.png')
+                _save_confusion_matrix_plot(fold_cm, f'{prefix}_confusion_matrix.png', title=f'Fold {fold + 1} validation confusion matrix (threshold={DECISION_THRESHOLD})')
 
-        fold_curve_data.append(curve_data)
+            fold_curve_data.append(curve_data)
+            _wandb_log_ranking(f'fold_{fold + 1}', val_result['labels'], val_result['probs'])
+
+            tprint(
+                f"F1={metrics['f1']:.3f} | Recall={metrics['recall']:.3f} | "
+                f"AP={metrics['average_precision']:.3f} | AUC={metrics['auc']:.3f} "
+                f"(baseline AP={metrics['prevalence']:.3f})"
+            )
+
+        avg = {key: float(np.nanmean([f[key] for f in fold_metrics])) for key in fold_metrics[0]}
+        std = {key: float(np.nanstd([f[key] for f in fold_metrics])) for key in fold_metrics[0]}
+
+        cumulative_curves = {}
+        fold_probabilities = None
+        fold_probabilities_path = None
+
+        if output_dir and fold_curve_data:
+            # Pooled-probability plots; CM uses the PR-derived ~80% recall threshold.
+            fold_pr_curves = [fd['pr_curve'] for fd in fold_curve_data]
+            fold_roc_curves = [fd['roc_curve'] for fd in fold_curve_data]
         
+            fold_probabilities, fold_probabilities_path = _save_fold_probabilities(
+                fold_y_true, fold_y_probs, fold_pr_curves, fold_roc_curves, output_dir, k
+            )
+
+            cumulative_curves['roc'] = _save_cumulative_roc_added(fold_probabilities['y_true_folds'],fold_probabilities['y_score_folds'], output_dir, k)
+            cumulative_curves['pr'] = _save_cumulative_pr_added(fold_probabilities['y_true_folds'],fold_probabilities['y_score_folds'], output_dir, k)
+            cumulative_curves['confusion_matrix'] = _save_cumulative_confusion_matrix(fold_probabilities['y_true_folds'], fold_probabilities['y_score_folds'], output_dir, cumulative_curves['pr']['threshold'])
+            cumulative_curves['loss'] = _save_cumulative_loss_curve(fold_curve_data, output_dir, k)
+            cumulative_curves['accuracy'] = _save_cumulative_accuracy_curve(fold_curve_data, output_dir, k)
+
+            tprint(f'\nSaved cumulative ROC: {cumulative_curves["roc"]["path"]}')
+            tprint(f'Saved cumulative PR:  {cumulative_curves["pr"]["path"]}')
+            tprint(f'Saved cumulative CM:  {cumulative_curves["confusion_matrix"]["path"]}')
+            tprint(f'Saved cumulative loss (train): {cumulative_curves["loss"]["train_path"]}')
+            tprint(f'Saved cumulative loss (val):   {cumulative_curves["loss"]["val_path"]}')
+            tprint(f'Saved cumulative acc (train):  {cumulative_curves["accuracy"]["train_path"]}')
+            tprint(f'Saved cumulative acc (val):    {cumulative_curves["accuracy"]["val_path"]}')
+            tprint(f'Saved fold probs:     {fold_probabilities_path}')
+            _wandb_log_kfold_cumulative(
+            fold_curve_data, fold_probabilities, cumulative_curves['pr']['threshold'],
+        )
+
+        tprint(f"\n{'=' * 80}")
+        tprint('Average metrics')
+        for key in avg:
+            tprint(f'  {key:18s}: {avg[key]:.4f} ± {std[key]:.4f}')
+        tprint('=' * 80)
+
+        return avg, std, fold_metrics, fold_curve_data, cumulative_curves, fold_probabilities
+    finally:
+        _wandb_close()
+
+
+def group_folds(baby_ids, strata, n_folds, seed=42):
+    """One array of window indices per fold. A baby is entirely inside one fold.
+
+    Fold i is the held-out piece of split i. Callers slice this list into
+    train, val, and test. A later multi-fold sweep reuses the same list.
+    """
+    if n_folds < 2:
+        raise ValueError(f'folds must be at least 2, got {n_folds}')
+    baby_ids = np.asarray(baby_ids)
+    strata = np.asarray(strata)
+    splitter = StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    folds = []
+    for _, held_out in splitter.split(np.zeros((len(baby_ids), 1)), strata, groups=baby_ids):
+        folds.append(np.asarray(held_out))
+    return folds
+
+
+def role_indices(folds, n_train_folds, n_val_folds):
+    """First folds train, next folds val, whatever remains is test."""
+    n_test_folds = len(folds) - n_train_folds - n_val_folds
+    if n_train_folds < 1 or n_val_folds < 1 or n_test_folds < 1:
+        raise ValueError(
+            f'need at least one train, val, and test fold; '
+            f'got train={n_train_folds} val={n_val_folds} test={n_test_folds} of {len(folds)}'
+        )
+    train_idx = np.concatenate(folds[:n_train_folds])
+    val_idx = np.concatenate(folds[n_train_folds:n_train_folds + n_val_folds])
+    test_idx = np.concatenate(folds[n_train_folds + n_val_folds:])
+    return train_idx, val_idx, test_idx
+
+
+def iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss):
+    """Each yielded point is one sweep candidate. Cross-entropy has no alpha or gamma."""
+    lrs = [float(lr) for lr in (lrs or [])]
+    l2s = [float(value) for value in (l2s or [])]
+    if not lrs:
+        raise ValueError('pass at least one --lr')
+    if not l2s:
+        raise ValueError('pass at least one --l2')
+    if any(value < 0 for value in l2s):
+        raise ValueError('--l2 must be >= 0')
+    if not use_focal_loss:
+        for lr, l2 in itertools.product(lrs, l2s):
+            yield None, None, lr, l2
+        return
+    alphas = [float(alpha) for alpha in (alphas or [])]
+    gammas = [float(gamma) for gamma in (gammas or [])]
+    if not alphas:
+        raise ValueError('focal loss needs --alpha; there is no default')
+    if not gammas:
+        raise ValueError('focal loss needs --gamma')
+    yield from itertools.product(alphas, gammas, lrs, l2s)
+
+
+def _one_gap_triple(alphas, gammas, lrs, l2s, use_focal_loss):
+    """Gap training is not swept. One alpha, one gamma, one lr, and one l2, or stop."""
+    triples = list(iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss))
+    if len(triples) != 1:
+        raise ValueError('unlabeled training takes one alpha, one gamma, one lr, and one l2')
+    return triples[0]
+
+
+def select_hparams(candidates, score_fn):
+    """Pick the lowest validation loss. Ties keep the earlier candidate.
+
+    One candidate is not scored. Validation cannot change the choice, so the
+    train-versus-val fit is skipped and no sweep run is opened. The caller
+    still refits on train plus val. score_fn must not receive test rows.
+    """
+    candidates = list(candidates)
+    if len(candidates) == 1:
+        alpha, gamma, lr, l2 = candidates[0]
+        row = {'alpha': alpha, 'gamma': gamma, 'lr': lr, 'l2': l2, 'val_loss': None}
+        tprint(f'  one setting alpha={alpha} gamma={gamma} lr={lr} l2={l2}; skip train/val')
+        return row, [row]
+    best = None
+    tried = []
+    for alpha, gamma, lr, l2 in candidates:
+        val_loss = float(score_fn(alpha, gamma, lr, l2))
+        row = {'alpha': alpha, 'gamma': gamma, 'lr': lr, 'l2': l2, 'val_loss': val_loss}
+        tried.append(row)
         tprint(
-            f"F1={metrics['f1']:.3f} | Recall={metrics['recall']:.3f} | "
-            f"AP={metrics['average_precision']:.3f} | AUC={metrics['auc']:.3f} "
-            f"(baseline AP={metrics['prevalence']:.3f})"
+            f'  candidate alpha={alpha} gamma={gamma} lr={lr} l2={l2} val_loss={val_loss:.6f}'
+        )
+        if best is None or val_loss < best['val_loss']:
+            best = row
+    return best, tried
+
+
+def _score_rows(model, features, labels, batch_size, device, use_focal_loss, alpha, gamma):
+    """One eval pass. Each row is kept once; the training sampler is not used."""
+    if len(labels) == 0:
+        raise ValueError('eval set is empty')
+    loader = DataLoader(EmbeddingDataset(features, labels), batch_size=batch_size)
+    model.eval()
+    losses, preds, ys, probs = [], [], [], []
+    with torch.no_grad():
+        for embs, batch_y in loader:
+            embs, batch_y = embs.to(device), batch_y.to(device)
+            logits = model(embs)
+            per_row = _batch_loss(
+                logits, batch_y, use_focal_loss, alpha, gamma, reduction='none',
+            )
+            losses.append(per_row.detach().cpu().numpy().ravel())
+            prob = torch.sigmoid(logits).detach().cpu().numpy().ravel()
+            probs.append(prob)
+            preds.append((prob >= DECISION_THRESHOLD).astype(int))
+            ys.append(batch_y.cpu().numpy().ravel().astype(int))
+    return (
+        np.concatenate(losses), np.concatenate(preds), np.concatenate(ys), np.concatenate(probs),
+    )
+
+
+def _class_points(losses, preds, labels):
+    """Mean loss and class accuracy inside label 0 and label 1.
+
+    These means are not the pooled loss. The pooled loss weights every row
+    equally, so the two class means do not average back to it.
+    """
+    losses = np.asarray(losses, dtype=float).ravel()
+    preds = np.asarray(preds).astype(int).ravel()
+    labels = np.asarray(labels).astype(int).ravel()
+    points = {}
+    for class_id in (0, 1):
+        mask = labels == class_id
+        n = int(mask.sum())
+        if n == 0:
+            points[class_id] = {
+                'n': 0, 'loss': None, 'accuracy': None, 'losses': np.array([], dtype=float),
+            }
+            continue
+        points[class_id] = {
+            'n': n,
+            'loss': float(losses[mask].mean()),
+            'accuracy': float(np.mean(preds[mask] == class_id)),
+            'losses': np.asarray(losses[mask], dtype=float),
+        }
+    return points
+
+
+def _horizon_masks(n_rows, horizon_index, threshold_days):
+    """One boolean mask per horizon. A single day uses every row."""
+    if horizon_index is None:
+        return [(int(threshold_days), np.ones(n_rows, dtype=bool))]
+    horizon_index = np.asarray(horizon_index)
+    return [(int(day), horizon_index == index) for index, day in enumerate(threshold_days)]
+
+
+def _group_metrics(losses, preds, labels, horizon_index, threshold_days):
+    """Split rows by horizon, then by class. One horizon passes its day as an int."""
+    return {
+        day: _class_points(losses[mask], preds[mask], labels[mask])
+        for day, mask in _horizon_masks(len(labels), horizon_index, threshold_days)
+    }
+
+
+def _pooled_by_horizon(losses, preds, labels, horizon_index, threshold_days):
+    """One loss and one accuracy per horizon. Both classes stay in the same mean."""
+    losses = np.asarray(losses, dtype=float).ravel()
+    preds = np.asarray(preds).astype(int).ravel()
+    labels = np.asarray(labels).astype(int).ravel()
+    pooled = {}
+    for day, mask in _horizon_masks(len(labels), horizon_index, threshold_days):
+        n = int(mask.sum())
+        if n == 0:
+            pooled[day] = {'n': 0, 'loss': None, 'accuracy': None}
+            continue
+        pooled[day] = {
+            'n': n,
+            'loss': float(losses[mask].mean()),
+            'accuracy': float(np.mean(preds[mask] == labels[mask])),
+        }
+    return pooled
+
+
+def _strip_epoch(by_day):
+    """Drop the per-row loss vector. Epoch curves keep the two scalars."""
+    return {
+        day: {
+            class_id: {'n': point['n'], 'loss': point['loss'], 'accuracy': point['accuracy']}
+            for class_id, point in classes.items()
+        }
+        for day, classes in by_day.items()
+    }
+
+
+def _empirical_cdf(losses):
+    """Sorted losses and y = 1/n ... n/n."""
+    ordered = np.sort(np.asarray(losses, dtype=float))
+    return ordered, np.arange(1, len(ordered) + 1) / len(ordered)
+
+
+# A chart logged on a run keeps the first 10,000 rows. Past that, the rest is dropped.
+_CHART_POINTS = 10000
+# Class 0 and class 1 share one CDF table, so each class gets half of that budget.
+_CDF_POINTS_PER_CLASS = 5000
+_PR_RECALL_MARKS = (0.70, 0.75, 0.80)
+
+
+def _spaced_indices(n, cap, force=()):
+    """Indices from the first point through the last, at most cap of them.
+
+    A run chart stores rows in the order given and drops everything after 10,000.
+    Spacing the points keeps both ends of the curve instead of only the first rows.
+    """
+    n = int(n)
+    cap = int(cap)
+    if n <= 0 or cap <= 0:
+        return np.array([], dtype=int)
+    if n <= cap:
+        idx = np.arange(n)
+    else:
+        idx = np.unique(np.round(np.linspace(0, n - 1, num=cap)).astype(int))
+    forced = [int(i) for i in force if 0 <= int(i) < n]
+    if forced:
+        idx = np.unique(np.concatenate([idx, np.asarray(forced, dtype=int)]))
+    if len(idx) <= cap:
+        return idx
+    keep = {0, n - 1, *forced}
+    extras = [int(i) for i in idx if int(i) not in keep]
+    room = cap - len(keep)
+    if room > 0 and extras:
+        chosen = np.round(np.linspace(0, len(extras) - 1, num=min(room, len(extras)))).astype(int)
+        keep.update(extras[int(j)] for j in chosen)
+    return np.array(sorted(i for i in keep if 0 <= i < n), dtype=int)
+
+
+def _setting_token(use_focal_loss, alpha, gamma, lr, l2):
+    """File token. .6g keeps 0.0003 and 0.0006, and 0.001 and 0.005, distinct."""
+    lr_token = f'{float(lr):.6g}'
+    l2_token = f'{float(l2):.6g}'
+    if not use_focal_loss:
+        return f'ce_lr{lr_token}_l2{l2_token}'
+    return f'a{float(alpha):.6g}_g{float(gamma):.6g}_lr{lr_token}_l2{l2_token}'
+
+
+def _rows_weighted(points, value_key):
+    """Mean of the rows behind these horizon points.
+
+    Each horizon already stores its own mean. Weighting by that horizon's row
+    count is the mean of the concatenated rows. Averaging the horizon means
+    would treat a small horizon as equal to a large one.
+    """
+    total_n = 0
+    total = 0.0
+    for point in points:
+        n = int(point['n'])
+        if n == 0 or point[value_key] is None:
+            continue
+        total_n += n
+        total += n * float(point[value_key])
+    if total_n == 0:
+        return 0, None
+    return total_n, total / total_n
+
+
+def _class_series(history, class_id, value_key):
+    """One value per epoch for this class, using rows from every horizon."""
+    values = []
+    n_total = 0
+    for step in history:
+        n_total, value = _rows_weighted(
+            (classes[class_id] for classes in step.values()), value_key,
+        )
+        if value is None:
+            return 0, []
+        values.append(value)
+    return n_total, values
+
+
+def _class_losses_all_horizons(cdf_by_day, class_id):
+    """Last-epoch per-row losses for one class, concatenated across horizons."""
+    parts = []
+    for classes in cdf_by_day.values():
+        losses = np.asarray(classes[class_id]['losses'], dtype=float).ravel()
+        if len(losses):
+            parts.append(losses)
+    if not parts:
+        return np.array([], dtype=float)
+    return np.concatenate(parts)
+
+
+def _two_class_lines(history, value_key):
+    """Epoch axis plus one line per class that has rows. Both classes share that axis."""
+    if not history:
+        return [], [], []
+    epochs = list(range(1, len(history) + 1))
+    ys, keys = [], []
+    for class_id in (0, 1):
+        n_total, values = _class_series(history, class_id, value_key)
+        if n_total == 0:
+            continue
+        ys.append([float(value) for value in values])
+        keys.append(f'class {class_id}')
+    return epochs, ys, keys
+
+
+def _cdf_lines(cdf_by_day):
+    """One CDF line per class. x is the fraction, y is the loss, horizons are concatenated."""
+    if not cdf_by_day:
+        return [], [], []
+    xs, ys, keys = [], [], []
+    for class_id in (0, 1):
+        raw = _class_losses_all_horizons(cdf_by_day, class_id)
+        if len(raw) == 0:
+            continue
+        ordered, cdf_y = _empirical_cdf(raw)
+        # Each class is thinned on its own, so class 0 cannot fill the table and drop class 1.
+        picked = _spaced_indices(len(ordered), _CDF_POINTS_PER_CLASS)
+        xs.append([float(cdf_y[i]) for i in picked])
+        ys.append([float(ordered[i]) for i in picked])
+        keys.append(f'class {class_id}')
+    return xs, ys, keys
+
+
+def _precision_at_recall(curve, target):
+    """Precision at the score whose recall is nearest the target.
+
+    This is the confusion-matrix rule. The target is a recall, and the value
+    read off the curve is the precision at that score.
+    """
+    thresholds = curve.get('thresholds')
+    if thresholds is None or len(thresholds) == 0:
+        return None
+    recall = np.asarray(curve['recall'], dtype=float)
+    precision = np.asarray(curve['precision'], dtype=float)
+    thresholds = np.asarray(thresholds, dtype=float)
+    index = int(np.argmin(np.abs(recall - target)))
+    if index >= len(thresholds):
+        return None
+    return {
+        'precision': float(precision[index]),
+        'recall': float(recall[index]),
+        'threshold': float(thresholds[index]),
+    }
+
+
+def _recall_cutoff(labels, probs, target=0.80):
+    """Score cutoff nearest the target recall. Label 1 is the positive class.
+
+    This is the old cumulative confusion-matrix rule, not the 0.5 accuracy cutoff.
+    """
+    hit = _precision_at_recall(_compute_pr_curve(labels, probs), target)
+    if hit is None:
+        return None
+    return hit['threshold']
+
+
+def _pooled_series(steps, value_key):
+    """One value per epoch. Every class and every horizon stays in the same mean."""
+    values = []
+    n_total = 0
+    for step in steps:
+        n_total, value = _rows_weighted(step.values(), value_key)
+        if value is None:
+            return 0, []
+        values.append(value)
+    return n_total, values
+
+
+def _line_chart(xs, ys, keys, title, xname):
+    """One hoverable chart. A shared x is one list; a CDF passes one x list per line."""
+    if not ys:
+        return None
+    return _wandb.plot.line_series(xs, ys, keys=keys, title=title, xname=xname)
+
+
+def _curve_points(x, y, cap, force=()):
+    """Points spaced along a curve that is already in chart order."""
+    x = np.asarray(x, dtype=float).ravel()
+    y = np.asarray(y, dtype=float).ravel()
+    picked = _spaced_indices(len(x), cap, force)
+    return x[picked], y[picked]
+
+
+def _threshold_curve(x, y, x_column, y_column, x_title, y_title, title, marks=None):
+    """Label-1 curve. Marks are extra points, such as precision at a fixed recall."""
+    if len(x) == 0:
+        return None
+    rows = [[float(xv), float(yv), 'label 1'] for xv, yv in zip(x, y)]
+    for mark in marks or []:
+        rows.append([float(mark['x']), float(mark['y']), mark['name']])
+    table = _wandb.Table(
+        data=rows,
+        columns=[x_column, y_column, 'class'],
+    )
+    return _wandb.plot.plot_table(
+        vega_spec_name='wandb/area-under-curve/v0',
+        data_table=table,
+        fields={'x': x_column, 'y': y_column, 'class': 'class'},
+        string_fields={'title': title, 'x-axis-title': x_title, 'y-axis-title': y_title},
+        split_table=False,
+    )
+
+
+def _put_chart(charts, key, build):
+    """One chart failure is printed and skipped. The rest of the run still logs."""
+    try:
+        chart = build()
+    except Exception:
+        tprint(f'wandb skip {key}:\n' + traceback.format_exc())
+        return
+    if chart is not None:
+        charts[key] = chart
+
+
+def _add_class_charts(charts, key_name, title_name, history, cdf_by_day):
+    """Loss and accuracy are one chart each, with class 0 and class 1 on it."""
+    for value_key, noun in (('loss', 'loss'), ('accuracy', 'accuracy')):
+        epochs, ys, keys = _two_class_lines(history, value_key)
+        _put_chart(
+            charts, f'{key_name}/{noun}',
+            lambda epochs=epochs, ys=ys, keys=keys, noun=noun: _line_chart(
+                epochs, ys, keys, f'{title_name} {noun}, all horizons', 'epoch',
+            ),
+        )
+    if cdf_by_day is None:
+        return
+    xs, ys, keys = _cdf_lines(cdf_by_day)
+    _put_chart(
+        charts, f'{key_name}/loss_cdf',
+        lambda xs=xs, ys=ys, keys=keys: _line_chart(
+            xs, ys, keys, f'{title_name} loss CDF, all horizons', 'CDF',
+        ),
+    )
+
+
+def _add_pooled_charts(charts, kind, pooled_train, pooled_eval):
+    """One line. Every class and every horizon is already inside the mean."""
+    epochs = list(range(1, len(pooled_train) + 1)) if pooled_train else []
+    series = (
+        ('cumulative_train_loss', 'cumulative train loss', _pooled_series(pooled_train, 'loss')),
+        ('cumulative_loss', f'cumulative {kind} loss', _pooled_series(pooled_eval, 'loss')),
+        ('cumulative_train_accuracy', 'cumulative train accuracy', _pooled_series(pooled_train, 'accuracy')),
+        ('cumulative_accuracy', f'cumulative {kind} accuracy', _pooled_series(pooled_eval, 'accuracy')),
+    )
+    for key, title, (n_rows, values) in series:
+        if n_rows == 0:
+            continue
+        values = [float(value) for value in values]
+        _put_chart(
+            charts, f'{kind}/{key}',
+            lambda epochs=epochs, values=values, title=title: _line_chart(
+                epochs, [values], ['all rows'], f'{title}, all horizons', 'epoch',
+            ),
         )
 
-    avg = {key: float(np.nanmean([f[key] for f in fold_metrics])) for key in fold_metrics[0]}
-    std = {key: float(np.nanstd([f[key] for f in fold_metrics])) for key in fold_metrics[0]}
 
-    cumulative_curves = {}
-    fold_probabilities = None
-    fold_probabilities_path = None
-
-    if output_dir and fold_curve_data:
-        # Pooled-probability plots; CM uses the PR-derived ~80% recall threshold.
-        fold_pr_curves = [fd['pr_curve'] for fd in fold_curve_data]
-        fold_roc_curves = [fd['roc_curve'] for fd in fold_curve_data]
-        
-        fold_probabilities, fold_probabilities_path = _save_fold_probabilities(
-            fold_y_true, fold_y_probs, fold_pr_curves, fold_roc_curves, output_dir, k
+def _add_ranking_charts(charts, kind, last_eval):
+    """Label 1 only, one horizon at a time. The matrix uses the 80% recall cutoff."""
+    if not last_eval:
+        return
+    labels = np.asarray(last_eval['labels']).astype(int).ravel()
+    probs = np.asarray(last_eval['probs'], dtype=float).ravel()
+    for day, mask in _horizon_masks(len(labels), last_eval['horizon'], last_eval['threshold_days']):
+        day_labels = labels[mask]
+        day_probs = probs[mask]
+        if len(day_labels) == 0 or len(np.unique(day_labels)) < 2:
+            tprint(f'skip {kind} {int(day)}d ROC/PR/CM: one class')
+            continue
+        roc = _compute_roc_curve(day_labels, day_probs)
+        pr = _compute_pr_curve(day_labels, day_probs)
+        roc_x, roc_y = _curve_points(roc['fpr'], roc['tpr'], _CHART_POINTS)
+        # Measured on the full curve, then kept inside the logged points.
+        marks = []
+        for target in _PR_RECALL_MARKS:
+            hit = _precision_at_recall(pr, target)
+            if hit is not None:
+                marks.append({
+                    'x': hit['recall'],
+                    'y': hit['precision'],
+                    'name': f'recall {target:.2f}',
+                    'precision': hit['precision'],
+                    'target': target,
+                })
+        recall = np.asarray(pr['recall'], dtype=float)
+        precision = np.asarray(pr['precision'], dtype=float)
+        order = np.argsort(recall, kind='mergesort')
+        recall, precision = recall[order], precision[order]
+        force = [int(np.argmin(np.abs(recall - mark['x']))) for mark in marks]
+        pr_x, pr_y = _curve_points(recall, precision, _CHART_POINTS - len(marks), force)
+        mark_text = ', '.join(
+            f"P@R{int(round(mark['target'] * 100))}={mark['precision']:.3f}" for mark in marks
+        )
+        # Added after force. A shared name draws the horizontal baseline; force would
+        # snap these endpoints onto the model curve.
+        prevalence = float(pr['prevalence'])
+        marks = marks + [
+            {'x': 0.0, 'y': prevalence, 'name': f'prevalence {prevalence:.3f}'},
+            {'x': 1.0, 'y': prevalence, 'name': f'prevalence {prevalence:.3f}'},
+        ]
+        pr_title = (
+            f'{kind} {int(day)}d precision-recall, label 1, '
+            f'AP={pr["average_precision"]:.3f}, prevalence={prevalence:.3f}'
+        )
+        if mark_text:
+            pr_title = f'{pr_title}, {mark_text}'
+        _put_chart(
+            charts, f'{kind}/{int(day)}d/roc',
+            lambda roc_x=roc_x, roc_y=roc_y, roc=roc, day=day: _threshold_curve(
+                roc_x, roc_y, 'fpr', 'tpr',
+                'False positive rate', 'True positive rate',
+                f'{kind} {int(day)}d ROC, label 1, AUC={roc["auc"]:.3f}',
+            ),
+        )
+        _put_chart(
+            charts, f'{kind}/{int(day)}d/pr',
+            lambda pr_x=pr_x, pr_y=pr_y, marks=marks, pr_title=pr_title: _threshold_curve(
+                pr_x, pr_y, 'recall', 'precision',
+                'Recall', 'Precision',
+                pr_title,
+                marks,
+            ),
+        )
+        cutoff = _recall_cutoff(day_labels, day_probs)
+        if cutoff is None:
+            tprint(f'skip {kind} {int(day)}d confusion matrix: no recall cutoff')
+            continue
+        preds = [int(value) for value in _predictions_from_probs(day_probs, cutoff)]
+        truth = [int(value) for value in day_labels]
+        _put_chart(
+            charts, f'{kind}/{int(day)}d/confusion_matrix',
+            lambda preds=preds, truth=truth, day=day, cutoff=cutoff: _wandb.plot.confusion_matrix(
+                preds=preds, y_true=truth, class_names=['0', '1'],
+                title=f'{kind} {int(day)}d confusion matrix (recall 0.80 cutoff={cutoff:.4f})',
+            ),
         )
 
-        cumulative_curves['roc'] = _save_cumulative_roc_added(fold_probabilities['y_true_folds'],fold_probabilities['y_score_folds'], output_dir, k)
-        cumulative_curves['pr'] = _save_cumulative_pr_added(fold_probabilities['y_true_folds'],fold_probabilities['y_score_folds'], output_dir, k)
-        cumulative_curves['confusion_matrix'] = _save_cumulative_confusion_matrix(fold_probabilities['y_true_folds'], fold_probabilities['y_score_folds'], output_dir, cumulative_curves['pr']['threshold'])
-        cumulative_curves['loss'] = _save_cumulative_loss_curve(fold_curve_data, output_dir, k)
-        cumulative_curves['accuracy'] = _save_cumulative_accuracy_curve(fold_curve_data, output_dir, k)
 
-        tprint(f'\nSaved cumulative ROC: {cumulative_curves["roc"]["path"]}')
-        tprint(f'Saved cumulative PR:  {cumulative_curves["pr"]["path"]}')
-        tprint(f'Saved cumulative CM:  {cumulative_curves["confusion_matrix"]["path"]}')
-        tprint(f'Saved cumulative loss (train): {cumulative_curves["loss"]["train_path"]}')
-        tprint(f'Saved cumulative loss (val):   {cumulative_curves["loss"]["val_path"]}')
-        tprint(f'Saved cumulative acc (train):  {cumulative_curves["accuracy"]["train_path"]}')
-        tprint(f'Saved cumulative acc (val):    {cumulative_curves["accuracy"]["val_path"]}')
-        tprint(f'Saved fold probs:     {fold_probabilities_path}')
+def _emit_holdout_figures(
+    kind, eval_history, train_history, pooled_train, pooled_eval, cdf_by_day, last_eval,
+):
+    """Log the sweep or refit charts once. No PNG is written for these charts."""
+    if not _wandb_open_flag:
+        return
+    charts = {}
+    _add_class_charts(charts, f'{kind}_train', 'train', train_history, None)
+    _add_class_charts(charts, kind, kind, eval_history, cdf_by_day)
+    _add_pooled_charts(charts, kind, pooled_train, pooled_eval)
+    _add_ranking_charts(charts, kind, last_eval)
+    if not charts:
+        return
+    # val/* and test/* are bound to epoch. This log has no epoch, so those keys would be dropped.
+    _wandb.log({f'figures/{key}': chart for key, chart in charts.items()})
 
-    tprint(f"\n{'=' * 80}")
-    tprint('Average metrics')
-    for key in avg:
-        tprint(f'  {key:18s}: {avg[key]:.4f} ± {std[key]:.4f}')
-    tprint('=' * 80)
 
-    return avg, std, fold_metrics, fold_curve_data, cumulative_curves, fold_probabilities
+def _history_record(alpha, gamma, lr, history, cdf_by_day=None):
+    """Scalars for every epoch. The raw loss vector is kept only for the test CDF."""
+    by_threshold = {}
+    for day in history[0]:
+        by_threshold[day] = {}
+        for class_id in (0, 1):
+            n = history[0][day][class_id]['n']
+            entry = {
+                'n': n,
+                'loss': [step[day][class_id]['loss'] for step in history] if n else [],
+                'accuracy': [step[day][class_id]['accuracy'] for step in history] if n else [],
+            }
+            if cdf_by_day is not None:
+                entry['cdf_loss'] = np.asarray(cdf_by_day[day][class_id]['losses'], dtype=float)
+            by_threshold[day][class_id] = entry
+    return {
+        'alpha': alpha,
+        'gamma': gamma,
+        'lr': lr,
+        'epochs': list(range(1, len(history) + 1)),
+        'by_threshold': by_threshold,
+    }
+
+
+# Set only when a run is open. Import happens inside _wandb_enabled so a missing
+# package does not break training that has no WANDB_API_KEY.
+_wandb = None
+_wandb_open_flag = False
+_wandb_interval = 0
+_wandb_failure_printed = False
+# One id for this process. Every candidate and the refit share it, so they sit
+# in one folder. The next submit is a new process and gets a new folder.
+# WANDB_RUN_GROUP overrides the timestamp when a submit file wants a fixed name.
+_WANDB_LAUNCH = os.environ.get('WANDB_RUN_GROUP') or time.strftime('%Y%m%d-%H%M%S')
+
+
+def _wandb_report_failure(message):
+    """One line per job. A sweep would otherwise repeat this for every candidate."""
+    global _wandb_failure_printed
+    if _wandb_failure_printed:
+        return
+    _wandb_failure_printed = True
+    tprint(message)
+
+
+def _wandb_enabled():
+    """On only when the key is set and the package imports. Otherwise the job is unchanged."""
+    if not os.environ.get('WANDB_API_KEY'):
+        _wandb_report_failure('wandb off: WANDB_API_KEY is not set')
+        return False
+    global _wandb
+    if _wandb is not None:
+        return True
+    try:
+        import wandb
+    except ImportError as exc:
+        _wandb_report_failure(f'wandb failed: {exc}')
+        return False
+    _wandb = wandb
+    return True
+
+
+def _wandb_group_name(group):
+    """Folder name: the curve directory, plus this process's launch id."""
+    folder = os.path.basename(os.path.normpath(group or 'holdout')) or 'holdout'
+    return f'{folder}-{_WANDB_LAUNCH}'
+
+
+def _wandb_open(group, job_type, name, config, n_folds=None):
+    """One run per config. Every run in this process uses the same group."""
+    global _wandb_open_flag, _wandb_interval
+    if not _wandb_enabled():
+        return
+    _wandb_interval = 0
+    project = os.environ.get('WANDB_PROJECT', 'nicu-mortality')
+    run_group = _wandb_group_name(group)
+    try:
+        _wandb.init(
+            project=project,
+            group=run_group,
+            job_type=job_type,
+            name=name,
+            config=config,
+            reinit=True,
+        )
+    except Exception:
+        tprint('wandb failed:\n' + traceback.format_exc())
+        raise
+    _wandb_open_flag = True
+    tprint(f'wandb on: project={project} group={run_group} name={name}')
+    _wandb.define_metric('epoch')
+    _wandb.define_metric('interval')
+    for key in (
+        'train/loss', 'train/accuracy', 'val/loss', 'val/accuracy', 'test/loss', 'test/accuracy',
+    ):
+        _wandb.define_metric(key, step_metric='epoch')
+    _wandb.define_metric('train/interval_loss', step_metric='interval')
+    _wandb.define_metric('val/*', step_metric='epoch')
+    _wandb.define_metric('test/*', step_metric='epoch')
+    _wandb.define_metric('cumulative/*', step_metric='epoch')
+    # The interval key is named on its own. A fold glob would also bind it to epoch.
+    for fold_n in range(1, int(n_folds or 0) + 1):
+        fold_key = f'fold_{fold_n}'
+        for name in ('train/loss', 'train/accuracy', 'val/loss', 'val/accuracy', 'gap_hours'):
+            _wandb.define_metric(f'{fold_key}/{name}', step_metric='epoch')
+        _wandb.define_metric(f'{fold_key}/train/interval_loss', step_metric='interval')
+
+
+def _wandb_log(payload, step):
+    if not _wandb_open_flag:
+        return
+    _wandb.log(payload, step=step)
+
+
+def _wandb_close():
+    global _wandb_open_flag
+    if not _wandb_open_flag:
+        return
+    _wandb_open_flag = False
+    _wandb.finish()
+
+
+def _wandb_log_intervals(key, values):
+    """5-batch means use their own step. They are not one point per epoch."""
+    global _wandb_interval
+    for value in values:
+        _wandb_interval += 1
+        _wandb_log({key: float(value), 'interval': _wandb_interval}, step=_wandb_interval)
+
+
+def _wandb_log_classes(prefix, by_day, epoch, pooled_loss, pooled_accuracy):
+    """Class means are logged in the loop. The PNG is written only after the run."""
+    payload = {
+        'epoch': epoch,
+        f'{prefix}/loss': pooled_loss,
+        f'{prefix}/accuracy': pooled_accuracy,
+    }
+    for day, classes in by_day.items():
+        for class_id, point in classes.items():
+            if point['n'] == 0:
+                continue
+            payload[f'{prefix}/{int(day)}d/class_{class_id}/loss'] = point['loss']
+            payload[f'{prefix}/{int(day)}d/class_{class_id}/accuracy'] = point['accuracy']
+    _wandb_log(payload, step=epoch)
+
+
+def _binary_proba(probs):
+    p = np.asarray(probs, dtype=float).ravel()
+    return np.column_stack([1.0 - p, p])
+
+
+def _wandb_log_ranking(key, labels, probs, threshold=DECISION_THRESHOLD):
+    """ROC and PR need both classes. A one-class slice still tries the confusion matrix."""
+    if not _wandb_open_flag:
+        return
+    labels = np.asarray(labels).astype(int).ravel()
+    probs = np.asarray(probs, dtype=float).ravel()
+    if len(labels) == 0:
+        return
+    if len(np.unique(labels)) < 2:
+        tprint(f'wandb skip {key} ROC/PR: one class')
+    else:
+        try:
+            proba = _binary_proba(probs)
+            _wandb.log({
+                f'{key}/roc': _wandb.plot.roc_curve(labels, proba, labels=['0', '1']),
+                f'{key}/pr': _wandb.plot.pr_curve(labels, proba, labels=['0', '1']),
+            })
+        except Exception:
+            tprint(f'wandb skip {key} ROC/PR:\n' + traceback.format_exc())
+    try:
+        preds = _predictions_from_probs(probs, threshold)
+        _wandb.log({
+            f'{key}/confusion_matrix': _wandb.plot.confusion_matrix(
+                preds=preds, y_true=labels, class_names=['0', '1'],
+            ),
+        })
+    except Exception:
+        tprint(f'wandb skip {key} confusion matrix:\n' + traceback.format_exc())
+
+
+def _wandb_log_split_ranking(prefix, last_eval):
+    if not _wandb_open_flag or not last_eval:
+        return
+    labels = last_eval['labels']
+    probs = last_eval['probs']
+    horizon = last_eval['horizon']
+    if horizon is None:
+        _wandb_log_ranking(f'{prefix}/{int(last_eval["threshold_days"])}d', labels, probs)
+        return
+    days = [int(day) for day in last_eval['threshold_days']]
+    horizon = np.asarray(horizon)
+    for index, day in enumerate(days):
+        mask = horizon == index
+        _wandb_log_ranking(f'{prefix}/{day}d', labels[mask], probs[mask])
+
+
+def _wandb_log_gap(fold, epoch, hours):
+    """Unlabeled path only. The labelled holdout never draws death gaps."""
+    if not _wandb_open_flag:
+        return
+    _wandb_log({
+        'epoch': int(epoch),
+        f'fold_{int(fold)}/gap_hours': _wandb.Histogram(np.asarray(hours, dtype=float)),
+    }, step=int(epoch))
+
+
+def _wandb_log_kfold_cumulative(fold_curve_data, fold_probabilities, cm_threshold):
+    """Mean and std are the bold lines on the cumulative PNGs. One series, not one line per fold."""
+    if not _wandb_open_flag or not fold_curve_data:
+        return
+    train_loss = np.array([fd['train_losses'] for fd in fold_curve_data], dtype=float)
+    train_acc = np.array([fd['train_accs'] for fd in fold_curve_data], dtype=float)
+    for epoch, loss_m, loss_s, acc_m, acc_s in zip(
+        range(1, train_loss.shape[1] + 1),
+        train_loss.mean(0), train_loss.std(0), train_acc.mean(0), train_acc.std(0),
+    ):
+        _wandb_log({
+            'epoch': epoch,
+            'cumulative/train/loss': float(loss_m),
+            'cumulative/train/loss_std': float(loss_s),
+            'cumulative/train/accuracy': float(acc_m),
+            'cumulative/train/accuracy_std': float(acc_s),
+        }, step=epoch)
+    val_epochs = np.asarray(fold_curve_data[0]['val_epochs'], dtype=int)
+    val_loss = np.array([fd['val_losses'] for fd in fold_curve_data], dtype=float)
+    val_acc = np.array([fd['val_accs'] for fd in fold_curve_data], dtype=float)
+    for epoch, loss_m, loss_s, acc_m, acc_s in zip(
+        val_epochs, val_loss.mean(0), val_loss.std(0), val_acc.mean(0), val_acc.std(0),
+    ):
+        _wandb_log({
+            'epoch': int(epoch),
+            'cumulative/val/loss': float(loss_m),
+            'cumulative/val/loss_std': float(loss_s),
+            'cumulative/val/accuracy': float(acc_m),
+            'cumulative/val/accuracy_std': float(acc_s),
+        }, step=int(epoch))
+    if not fold_probabilities:
+        return
+    labels = np.concatenate([np.asarray(y).ravel() for y in fold_probabilities['y_true_folds']])
+    probs = np.concatenate([np.asarray(p).ravel() for p in fold_probabilities['y_score_folds']])
+    # Same cutoff as the cumulative confusion-matrix PNG: nearest 80% recall, not 0.5.
+    _wandb_log_ranking('cumulative', labels, probs, threshold=cm_threshold)
+
+
+def _wandb_log_cdfs(cdf_by_day):
+    """The CDF is one chart at the last refit epoch, not a histogram."""
+    if not _wandb_open_flag or not cdf_by_day:
+        return
+    for day, classes in cdf_by_day.items():
+        for class_id, point in classes.items():
+            if point['n'] == 0:
+                continue
+            ordered, cdf_y = _empirical_cdf(point['losses'])
+            table = _wandb.Table(
+                data=[[float(x), float(y)] for x, y in zip(ordered, cdf_y)],
+                columns=['loss', 'cdf'],
+            )
+            _wandb.log({
+                f'test/{int(day)}d/class_{class_id}/loss_cdf': _wandb.plot.line(
+                    table, 'loss', 'cdf', title=f'{int(day)}d class {class_id} loss CDF',
+                ),
+            })
+
+
+def _wandb_config(
+    alpha, gamma, lr, l2, use_focal_loss, threshold_days, positive_copies,
+    hp_epochs=None, train_epochs=None, n_folds=None, n_train_folds=None, n_val_folds=None,
+):
+    config = {
+        'alpha': alpha,
+        'gamma': gamma,
+        'lr': lr,
+        'l2': l2,
+        'use_focal_loss': use_focal_loss,
+        'threshold_days': threshold_days,
+        'positive_copies': positive_copies,
+    }
+    for key, value in (
+        ('hp_epochs', hp_epochs), ('train_epochs', train_epochs),
+        ('n_folds', n_folds), ('n_train_folds', n_train_folds), ('n_val_folds', n_val_folds),
+    ):
+        if value is not None:
+            config[key] = value
+    return config
+
+
+def _fit_mlp(
+    train_x, train_y, epochs, batch_size, lr, device,
+    use_focal_loss, alpha, gamma, positive_copies, val_x=None, val_y=None,
+    eval_horizon=None, threshold_days=None, keep_cdf=False, log_prefix='val',
+    weight_decay=0.0,
+):
+    """Train on train_x. The returned loss is the pooled eval mean at the last epoch.
+
+    That mean is the sweep score. Train curves come from the training batches.
+    Eval curves come from one pass over val_x or the test matrix.
+    """
+    if use_focal_loss:
+        alpha = _require_focal_alpha(alpha)
+    if val_x is not None and threshold_days is None:
+        raise ValueError('threshold_days is required to score an eval set')
+    sampler = UniformClassBatchSampler(train_y, batch_size, positive_copies=positive_copies)
+    train_loader = DataLoader(EmbeddingDataset(train_x, train_y), batch_sampler=sampler)
+    model = Classifier(train_x.shape[1], positive_ratio=float(np.mean(train_y))).to(device)
+    # weight_decay adds λw to the gradient: L2 on every parameter, including bias.
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    history, train_history = [], []
+    pooled_train, pooled_eval = [], []
+    cdf_by_day = None
+    pooled = None
+    last_eval = None
+    for epoch_i in range(epochs):
+        # None when there is no eval chart. The training call still takes its step.
+        chart = {} if val_x is not None else None
+        _run_epoch(
+            model, train_loader, device, optimizer, use_focal_loss, alpha, gamma, chart=chart,
+        )
+        if val_x is None:
+            continue
+        losses, preds, ys, probs = _score_rows(
+            model, val_x, val_y, batch_size, device, use_focal_loss, alpha, gamma,
+        )
+        by_day = _group_metrics(losses, preds, ys, eval_horizon, threshold_days)
+        pooled = float(np.mean(losses))
+        history.append(_strip_epoch(by_day))
+        train_history.append(chart['by_class'])
+        pooled_train.append(chart['pooled'])
+        pooled_eval.append(_pooled_by_horizon(losses, preds, ys, eval_horizon, threshold_days))
+        if epoch_i == epochs - 1:
+            cdf_by_day = by_day
+            last_eval = {
+                'labels': ys, 'probs': probs, 'horizon': eval_horizon, 'threshold_days': threshold_days,
+            }
+    return model, pooled, history, cdf_by_day, last_eval, train_history, pooled_train, pooled_eval
+
+
+def _metric_scalars(result):
+    names = ('accuracy', 'precision', 'recall', 'f1', 'auc', 'average_precision', 'prevalence')
+    return {name: float(result[name]) for name in names}
+
+
+def _holdout_roles(baby_ids, strata, n_folds, n_train_folds, n_val_folds):
+    folds = group_folds(baby_ids, strata, n_folds)
+    train_idx, val_idx, test_idx = role_indices(folds, n_train_folds, n_val_folds)
+    tprint(
+        f'Holdout babies: folds={n_folds} train_folds={n_train_folds} '
+        f'val_folds={n_val_folds} test_folds={n_folds - n_train_folds - n_val_folds} | '
+        f'rows train={len(train_idx)} val={len(val_idx)} test={len(test_idx)}'
+    )
+    return train_idx, val_idx, test_idx
+
+
+def holdout_labelled(
+    mat, labels, baby_ids, alphas, gammas, lrs, l2s,
+    n_folds, n_train_folds, n_val_folds, hp_epochs, train_epochs,
+    batch_size, device, use_focal_loss, positive_copies,
+    output_dir=None, threshold_days=None,
+):
+    """Sweep on train/val, refit on train+val, score test once."""
+    y = np.asarray(labels, dtype=int)
+    train_idx, val_idx, test_idx = _holdout_roles(baby_ids, y, n_folds, n_train_folds, n_val_folds)
+    val_curves = []
+
+    def score(alpha, gamma, lr, l2):
+        token = _setting_token(use_focal_loss, alpha, gamma, lr, l2)
+        _wandb_open(
+            output_dir, 'sweep', token,
+            _wandb_config(
+                alpha, gamma, lr, l2, use_focal_loss, threshold_days, positive_copies,
+                hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds,
+            ),
+        )
+        try:
+            _, val_loss, history, cdf_by_day, last_eval, train_history, pooled_train, pooled_eval = _fit_mlp(
+                mat[train_idx], y[train_idx], hp_epochs, batch_size, lr, device,
+                use_focal_loss, alpha, gamma, positive_copies, mat[val_idx], y[val_idx],
+                threshold_days=threshold_days, log_prefix='val', weight_decay=l2,
+            )
+            val_curves.append(_history_record(alpha, gamma, lr, history))
+            _emit_holdout_figures(
+                'val', history, train_history, pooled_train, pooled_eval, cdf_by_day, last_eval,
+            )
+            return val_loss
+        finally:
+            _wandb_close()
+
+    winner, tried = select_hparams(iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss), score)
+    tprint(
+        f"Winner alpha={winner['alpha']} gamma={winner['gamma']} lr={winner['lr']} "
+        f"l2={winner['l2']} val_loss={winner['val_loss']}"
+    )
+    fit_idx = np.concatenate([train_idx, val_idx])
+    # Test curves start here, after the winner is fixed. They do not choose it.
+    refit_token = 'refit_' + _setting_token(
+        use_focal_loss, winner['alpha'], winner['gamma'], winner['lr'], winner['l2'],
+    )
+    _wandb_open(
+        output_dir, 'refit', refit_token,
+        _wandb_config(
+            winner['alpha'], winner['gamma'], winner['lr'], winner['l2'], use_focal_loss, threshold_days,
+            positive_copies, hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds,
+        ),
+    )
+    try:
+        model, _, test_history, cdf_by_day, last_eval, train_history, pooled_train, pooled_eval = _fit_mlp(
+            mat[fit_idx], y[fit_idx], train_epochs, batch_size, winner['lr'], device,
+            use_focal_loss, winner['alpha'], winner['gamma'], positive_copies,
+            mat[test_idx], y[test_idx], threshold_days=threshold_days, keep_cdf=True, log_prefix='test',
+            weight_decay=winner['l2'],
+        )
+        _emit_holdout_figures(
+            'test', test_history, train_history, pooled_train, pooled_eval, cdf_by_day, last_eval,
+        )
+    finally:
+        _wandb_close()
+    test_eval = _evaluate(
+        model, DataLoader(EmbeddingDataset(mat[test_idx], y[test_idx]), batch_size=batch_size), device,
+    )
+    test_metrics = _metric_scalars(test_eval)
+    for name, value in test_metrics.items():
+        tprint(f'  test {name:18s}: {value:.4f}')
+    return {
+        'selection': tried,
+        'winner': winner,
+        'test_metrics': test_metrics,
+        'class_curves': {
+            'val': val_curves,
+            'test': _history_record(winner['alpha'], winner['gamma'], winner['lr'], test_history, cdf_by_day),
+        },
+        'hp_epochs': hp_epochs,
+        'train_epochs': train_epochs,
+        'n_folds': n_folds,
+        'n_train_folds': n_train_folds,
+        'n_val_folds': n_val_folds,
+    }
+
+
+def holdout_multi(
+    emb, labels_by_threshold, baby_ids, alphas, gammas, lrs, l2s,
+    n_folds, n_train_folds, n_val_folds, hp_epochs, train_epochs,
+    batch_size, device, use_focal_loss, positive_copies, output_dir=None,
+):
+    """Same holdout as one horizon. The val loss pools every horizon's rows."""
+    thresholds = sorted(labels_by_threshold)
+    Y = np.stack([np.asarray(labels_by_threshold[t], dtype=int) for t in thresholds], axis=1)
+    if np.any(np.diff(Y, axis=1) < 0):
+        raise ValueError('Labels must be nested: positive at one threshold implies positive at every longer one.')
+    codes = np.eye(len(thresholds), dtype=np.float32)
+    # Stratify on how many horizons are positive, same rule as the old multi split.
+    train_idx, val_idx, test_idx = _holdout_roles(
+        baby_ids, Y.sum(axis=1), n_folds, n_train_folds, n_val_folds,
+    )
+
+    def matrices(idx):
+        return _expand_by_threshold(emb, Y, idx, codes)
+
+    val_curves = []
+
+    def score(alpha, gamma, lr, l2):
+        token = _setting_token(use_focal_loss, alpha, gamma, lr, l2)
+        _wandb_open(
+            output_dir, 'sweep', token,
+            _wandb_config(
+                alpha, gamma, lr, l2, use_focal_loss, thresholds, positive_copies,
+                hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds,
+            ),
+        )
+        try:
+            train_x, train_y, _ = matrices(train_idx)
+            val_x, val_y, val_thr = matrices(val_idx)
+            _, val_loss, history, cdf_by_day, last_eval, train_history, pooled_train, pooled_eval = _fit_mlp(
+                train_x, train_y, hp_epochs, batch_size, lr, device,
+                use_focal_loss, alpha, gamma, positive_copies, val_x, val_y,
+                eval_horizon=val_thr, threshold_days=thresholds, log_prefix='val',
+                weight_decay=l2,
+            )
+            val_curves.append(_history_record(alpha, gamma, lr, history))
+            _emit_holdout_figures(
+                'val', history, train_history, pooled_train, pooled_eval, cdf_by_day, last_eval,
+            )
+            return val_loss
+        finally:
+            _wandb_close()
+
+    winner, tried = select_hparams(iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss), score)
+    tprint(
+        f"Winner alpha={winner['alpha']} gamma={winner['gamma']} lr={winner['lr']} "
+        f"l2={winner['l2']} val_loss={winner['val_loss']}"
+    )
+    fit_idx = np.concatenate([train_idx, val_idx])
+    fit_x, fit_y, _ = matrices(fit_idx)
+    test_x, test_y, test_thr = matrices(test_idx)
+    # Test curves start here, after the winner is fixed. They do not choose it.
+    refit_token = 'refit_' + _setting_token(
+        use_focal_loss, winner['alpha'], winner['gamma'], winner['lr'], winner['l2'],
+    )
+    _wandb_open(
+        output_dir, 'refit', refit_token,
+        _wandb_config(
+            winner['alpha'], winner['gamma'], winner['lr'], winner['l2'], use_focal_loss, thresholds,
+            positive_copies, hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds,
+        ),
+    )
+    try:
+        model, _, test_history, cdf_by_day, last_eval, train_history, pooled_train, pooled_eval = _fit_mlp(
+            fit_x, fit_y, train_epochs, batch_size, winner['lr'], device,
+            use_focal_loss, winner['alpha'], winner['gamma'], positive_copies,
+            test_x, test_y, eval_horizon=test_thr, threshold_days=thresholds,
+            keep_cdf=True, log_prefix='test', weight_decay=winner['l2'],
+        )
+        _emit_holdout_figures(
+            'test', test_history, train_history, pooled_train, pooled_eval, cdf_by_day, last_eval,
+        )
+    finally:
+        _wandb_close()
+    per_threshold = {}
+    for column, threshold_days in enumerate(thresholds):
+        rows = test_thr == column
+        test_eval = _evaluate(
+            model,
+            DataLoader(EmbeddingDataset(test_x[rows], test_y[rows]), batch_size=batch_size),
+            device,
+        )
+        per_threshold[threshold_days] = _metric_scalars(test_eval)
+        tprint(f'  test {threshold_days}d average_precision={per_threshold[threshold_days]["average_precision"]:.4f}')
+    return {
+        'selection': tried,
+        'winner': winner,
+        'test_metrics': per_threshold,
+        'class_curves': {
+            'val': val_curves,
+            'test': _history_record(
+                winner['alpha'], winner['gamma'], winner['lr'], test_history, cdf_by_day,
+            ),
+        },
+        'thresholds': thresholds,
+        'hp_epochs': hp_epochs,
+        'train_epochs': train_epochs,
+        'n_folds': n_folds,
+        'n_train_folds': n_train_folds,
+        'n_val_folds': n_val_folds,
+    }
 
 
 def train_and_save_results(
@@ -1271,18 +2503,24 @@ def train_and_save_results(
     labels,
     baby_ids=None,
     use_focal_loss=True,
-    gamma=2.0,
     loss_name='Focal Loss',
     k=5,
-    epochs=50,
     batch_size=400,
-    lr=0.0006,
     batch_positive_ratio=None,
     positive_copies=2,
     binning_mode='seasonal',
     output_suffix='',
     unlabeled=None,
     include_labeled=True,
+    alphas=None,
+    gammas=None,
+    lrs=None,
+    l2s=None,
+    n_folds=5,
+    n_train_folds=3,
+    n_val_folds=1,
+    hp_epochs=10,
+    train_epochs=50,
 ):
     """Train one threshold and write results/curves using the classify suffix.
 
@@ -1315,25 +2553,42 @@ def train_and_save_results(
     output_dir = str(RESULTS_DIR / f'training_curves_{threshold_days}d_{loss_suffix}{bin_suffix}')
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Kfold device: {device}")
+    print(f"Device: {device}")
 
+    has_unlab = unlabeled is not None and len(unlabeled.get('embeddings') or []) > 0
+    if include_labeled and not has_unlab:
+        # Test babies never enter the sweep. The gap loader is a separate path below.
+        result = holdout_labelled(
+            _stack_emb(embeddings), labels, baby_ids, alphas, gammas, lrs, l2s,
+            n_folds, n_train_folds, n_val_folds, hp_epochs, train_epochs,
+            batch_size, device, use_focal_loss, positive_copies,
+            output_dir=output_dir, threshold_days=threshold_days,
+        )
+        filename = str(RESULTS_DIR / f'results_{threshold_days}d_{loss_suffix}{bin_suffix}.pkl')
+        with open(filename, 'wb') as f:
+            pl.dump({**result, 'loss_type': loss_name, 'curve_output_dir': output_dir}, f)
+        tprint(f'\nSaved: {filename}')
+        return result
+
+    alpha, gamma, lr, l2 = _one_gap_triple(alphas, gammas, lrs, l2s, use_focal_loss)
     avg, std, fold_metrics, fold_curve_data, cumulative_curves, fold_probabilities = k_fold_cv(
         embeddings,
         labels,
         baby_ids,
         k=k if include_labeled else 1,
-        epochs=epochs,
+        epochs=train_epochs,
         batch_size=batch_size,
         lr=lr,
         device=device,
         use_focal_loss=use_focal_loss,
-        alpha=None,
+        alpha=alpha,
         gamma=gamma,
         output_dir=output_dir,
         batch_positive_ratio=batch_positive_ratio,
         positive_copies=positive_copies,
         unlabeled=unlabeled,
         include_labeled=include_labeled,
+        l2=l2,
         threshold_us=threshold_days * 86400 * US_PER_SECOND,
     )
 
@@ -1350,6 +2605,7 @@ def train_and_save_results(
                 'curve_output_dir': output_dir,
                 'loss_type': loss_name,
                 'gamma': gamma if use_focal_loss else None,
+                'l2': l2,
             },
             f,
         )
@@ -1380,228 +2636,33 @@ def _expand_by_threshold(emb, Y, idx, codes):
     return X, y, thr
 
 
-def k_fold_cv_multi_threshold(
-    embeddings,
-    labels_by_threshold,
-    baby_ids,
-    k=5,
-    epochs=50,
-    batch_size=400,
-    lr=0.0006,
-    device='cpu',
-    use_focal_loss=True,
-    alpha=None,
-    gamma=2.0,
-    output_dir=None,
-    batch_positive_ratio=None,
-    positive_copies=2,
-):
-    """Grouped k-fold with ONE model per fold shared by every threshold.
-
-    embeddings and baby_ids hold one entry per window; labels_by_threshold maps
-    threshold_days to labels aligned with them. Folds split the windows by baby
-    and only then repeat each window per threshold, so a window's copies never
-    straddle train and val. Val is scored per threshold with the k_fold_cv
-    metrics. Returns {threshold_days: results dict}.
-
-    Each labelled epoch holds `positive_copies` of every positive row and every
-    negative row once. The batch ratio is that multiset's positive share.
-    """
-    # Kept so older callers still load. Labelled epochs are sized by positive_copies.
-    if batch_positive_ratio is not None:
-        tprint(
-            "batch_positive_ratio is not used for multi-threshold epochs; "
-            f"positive_copies={positive_copies:g} fixes the rows in each epoch"
-        )
-    thresholds = sorted(labels_by_threshold)
-    # L2-normalize before appending the code, so the code stays exactly 0/1.
-    emb = _stack_emb(embeddings)
-    Y = np.stack([np.asarray(labels_by_threshold[t], dtype=int) for t in thresholds], axis=1)
-    baby_ids = np.asarray(baby_ids)
-    codes = np.eye(len(thresholds), dtype=np.float32)
-    if np.any(np.diff(Y, axis=1) < 0):
-        raise ValueError('Labels must be nested: positive at one threshold implies positive at every longer one.')
-
-    if use_focal_loss and alpha is None:
-        alpha = _focal_alpha(Y)
-    loss_name = f'Focal (alpha={alpha:.3f}, gamma={gamma})' if use_focal_loss else 'BCE'
-    tprint(f"\n{'=' * 80}")
-    tprint(f'Multi-threshold k-fold CV | {loss_name} | StratifiedGroupKFold (by baby_id)')
-    tprint(
-        f'Windows: {len(Y)} × {len(thresholds)} thresholds = {Y.size} rows | '
-        f'Babies: {len(set(baby_ids.tolist()))} | Folds: {k}'
-    )
-    for j, t in enumerate(thresholds):
-        tprint(f'  {t}d code {codes[j].astype(int).tolist()}: pos rate {Y[:, j].mean():.3f} ({Y[:, j].sum()} positives)')
-    tprint(f'Input dim: {emb.shape[1]} embedding + {len(thresholds)} threshold code')
-    tprint('=' * 80)
-
-    t_dirs = {t: os.path.join(output_dir, f'{t}d') for t in thresholds} if output_dir else {}
-    for t_dir in t_dirs.values():
-        os.makedirs(t_dir, exist_ok=True)
-    per_t = {t: {'fold_metrics': [], 'fold_curve_data': [], 'y_true': [], 'y_probs': []} for t in thresholds}
-
-    # Stratify on how many thresholds a window is positive at, so each fold keeps every prevalence.
-    splitter = StratifiedGroupKFold(n_splits=k, shuffle=True, random_state=42)
-    for fold, (train_idx, val_idx) in enumerate(splitter.split(emb, Y.sum(axis=1), groups=baby_ids)):
-        tprint(f'Fold {fold + 1}/{k}...')
-        X_tr, y_tr, _ = _expand_by_threshold(emb, Y, train_idx, codes)
-        X_va, y_va, thr_va = _expand_by_threshold(emb, Y, val_idx, codes)
-
-        # y_tr is this fold's training rows only, repeated once per horizon.
-        batch_sampler = UniformClassBatchSampler(
-            labels=y_tr, batch_size=batch_size, positive_copies=positive_copies,
-        )
-        tprint(
-            f"  positive copies {positive_copies:g} | "
-            f"batch positive ratio {batch_sampler.batch_positive_ratio:.4f}"
-        )
-
-        train_loader = DataLoader(
-            EmbeddingDataset(X_tr, y_tr),
-            batch_sampler=batch_sampler,
-        )
-        val_loader = DataLoader(EmbeddingDataset(X_va, y_va), batch_size=batch_size)
-        model = Classifier(X_tr.shape[1], positive_ratio=y_tr.mean()).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-
-        # Same schedule as k_fold_cv. Val loss / accuracy pool every threshold's val rows.
-        train_losses, train_accs, train_interval_losses = [], [], []
-        val_losses, val_accs, val_epochs = [], [], []
-        for epoch in range(1, epochs + 1):
-            # Same rows for this epoch's loss and accuracy.
-            epoch_batches = list(train_loader)
-            train_losses.append(_run_epoch(
-                model, epoch_batches, device, optimizer, use_focal_loss, alpha, gamma, train_interval_losses
-            ))
-            train_accs.append(_evaluate(model, epoch_batches, device)['accuracy'])
-            if epoch % 5 == 0:
-                val_losses.append(_run_epoch(model, val_loader, device, None, use_focal_loss, alpha, gamma))
-                val_accs.append(_evaluate(model, val_loader, device)['accuracy'])
-                val_epochs.append(epoch)
-        shared_curves = {
-            'train_losses': train_losses,
-            'train_accs': train_accs,
-            'train_interval_losses': train_interval_losses,
-            'val_losses': val_losses,
-            'val_accs': val_accs,
-            'val_epochs': val_epochs,
-        }
-        if output_dir:
-            prefix = os.path.join(output_dir, f'fold_{fold + 1}')
-            _save_loss_curve(train_losses, val_losses, val_epochs, f'{prefix}_loss.png')
-            _save_interval_loss_curve(train_interval_losses, f'{prefix}_interval_loss.png')
-
-        # Score each threshold on its own val rows: same windows, different code.
-        fold_probs = []
-        for j, t in enumerate(thresholds):
-            rows = thr_va == j
-            val_result = _evaluate(
-                model, DataLoader(EmbeddingDataset(X_va[rows], y_va[rows]), batch_size=batch_size), device
-            )
-            labels_t, probs_t = val_result['labels'], val_result['probs']
-            metrics = {name: val_result[name] for name in ('accuracy', 'precision', 'recall', 'f1', 'auc', 'average_precision', 'prevalence')}
-            pr_curve = _compute_pr_curve(labels_t, probs_t)
-            roc_curve_data = _compute_roc_curve(labels_t, probs_t)
-            per_t[t]['fold_metrics'].append(metrics)
-            per_t[t]['fold_curve_data'].append({**shared_curves, 'pr_curve': pr_curve, 'roc_curve': roc_curve_data})
-            per_t[t]['y_true'].append(labels_t)
-            per_t[t]['y_probs'].append(probs_t)
-            fold_probs.append(probs_t)
-
-            if output_dir:
-                prefix = os.path.join(t_dirs[t], f'fold_{fold + 1}')
-                _plot_pr_curve(pr_curve, f'{prefix}_pr.png')
-                _plot_roc_curve(roc_curve_data, f'{prefix}_roc.png')
-                fold_cm = _confusion_matrix_counts(labels_t, _predictions_from_probs(probs_t))
-                _save_confusion_matrix_plot(
-                    fold_cm, f'{prefix}_confusion_matrix.png',
-                    title=f'{t}d fold {fold + 1} validation confusion matrix (threshold={DECISION_THRESHOLD})',
-                )
-            tprint(
-                f"  {t}d: F1={metrics['f1']:.3f} | Recall={metrics['recall']:.3f} | "
-                f"AP={metrics['average_precision']:.3f} | AUC={metrics['auc']:.3f} "
-                f"(baseline AP={metrics['prevalence']:.3f}) | mean prob={probs_t.mean():.3f}"
-            )
-
-        # Labels are nested, so a window's predicted risk should not drop as the horizon grows.
-        tprint(
-            f"  val windows with risk({thresholds[0]}d) > risk({thresholds[-1]}d): "
-            f"{np.mean(fold_probs[0] > fold_probs[-1]):.1%}"
-        )
-        # Rows are repeated once per threshold; free them before the next fold builds its own.
-        del X_tr, y_tr, X_va, y_va, train_loader, val_loader
-
-    # Loss / accuracy curves belong to the one shared model, so they are saved once.
-    shared_paths = {}
-    if output_dir:
-        all_folds = per_t[thresholds[0]]['fold_curve_data']
-        shared_paths['loss'] = _save_cumulative_loss_curve(all_folds, output_dir, k)
-        shared_paths['accuracy'] = _save_cumulative_accuracy_curve(all_folds, output_dir, k)
-
-    # Per-threshold summary and pooled-fold plots, in the same format as k_fold_cv.
-    results = {}
-    for t in thresholds:
-        fold_metrics = per_t[t]['fold_metrics']
-        fold_curve_data = per_t[t]['fold_curve_data']
-        avg = {key: float(np.nanmean([f[key] for f in fold_metrics])) for key in fold_metrics[0]}
-        std = {key: float(np.nanstd([f[key] for f in fold_metrics])) for key in fold_metrics[0]}
-
-        cumulative_curves = dict(shared_paths)
-        fold_probabilities = None
-        if output_dir:
-            fold_probabilities, _ = _save_fold_probabilities(
-                per_t[t]['y_true'], per_t[t]['y_probs'],
-                [fd['pr_curve'] for fd in fold_curve_data],
-                [fd['roc_curve'] for fd in fold_curve_data],
-                t_dirs[t], k,
-            )
-            y_folds, p_folds = fold_probabilities['y_true_folds'], fold_probabilities['y_score_folds']
-            cumulative_curves['roc'] = _save_cumulative_roc_added(y_folds, p_folds, t_dirs[t], k)
-            cumulative_curves['pr'] = _save_cumulative_pr_added(y_folds, p_folds, t_dirs[t], k)
-            # As in k_fold_cv, the cumulative CM uses the PR-derived ~80% recall cutoff.
-            cumulative_curves['confusion_matrix'] = _save_cumulative_confusion_matrix(
-                y_folds, p_folds, t_dirs[t], cumulative_curves['pr']['threshold']
-            )
-
-        tprint(f"\n{t}d average metrics (shared model)")
-        for key in avg:
-            tprint(f'  {key:18s}: {avg[key]:.4f} ± {std[key]:.4f}')
-        results[t] = {
-            'avg': avg,
-            'std': std,
-            'fold_metrics': fold_metrics,
-            'fold_curve_data': fold_curve_data,
-            'cumulative_curves': cumulative_curves,
-            'fold_probabilities': fold_probabilities,
-        }
-    return results
-
-
 def train_and_save_results_multi_threshold(
     embeddings,
     labels_by_threshold,
     baby_ids,
     use_focal_loss=True,
-    gamma=2.0,
     loss_name='Focal Loss',
-    k=5,
-    epochs=50,
     batch_size=400,
-    lr=0.0006,
     output_suffix='',
     positive_copies=2,
+    alphas=None,
+    gammas=None,
+    lrs=None,
+    l2s=None,
+    n_folds=5,
+    n_train_folds=3,
+    n_val_folds=1,
+    hp_epochs=10,
+    train_epochs=50,
 ):
     """Train ONE model for all thresholds and write one results pickle per threshold.
 
-    Pickles keep the train_and_save_results keys (plus 'thresholds') and are
-    named results_{N}d_{focal|ce}{suffix}_multi.pkl, so they load next to the
-    per-threshold results for comparison.
+    Pickles are named results_{N}d_{focal|ce}{suffix}_multi.pkl.
     """
     thresholds = sorted(labels_by_threshold)
     tprint(f"\n{'=' * 80}\nThresholds: {thresholds} days, one shared model ({loss_name})\n{'=' * 80}")
 
-    # k copies of each positive training row, and every negative row once.
+    # positive_copies of each positive training row, and every negative row once.
     tprint(
         f"Labelled epochs: {positive_copies:g} copies of each positive training row, "
         "every negative row once"
@@ -1613,37 +2674,30 @@ def train_and_save_results_multi_threshold(
     output_dir = str(RESULTS_DIR / f'training_curves_{loss_suffix}{suffix}')
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    tprint(f"Kfold device: {device}")
+    tprint(f"Device: {device}")
 
-    results = k_fold_cv_multi_threshold(
-        embeddings,
-        labels_by_threshold,
-        baby_ids,
-        k=k,
-        epochs=epochs,
-        batch_size=batch_size,
-        lr=lr,
-        device=device,
-        use_focal_loss=use_focal_loss,
-        gamma=gamma,
-        output_dir=output_dir,
-        positive_copies=positive_copies,
+    result = holdout_multi(
+        _stack_emb(embeddings), labels_by_threshold, baby_ids, alphas, gammas, lrs, l2s,
+        n_folds, n_train_folds, n_val_folds, hp_epochs, train_epochs,
+        batch_size, device, use_focal_loss, positive_copies, output_dir=output_dir,
     )
-
-    for t, result in results.items():
-        filename = str(RESULTS_DIR / f'results_{t}d_{loss_suffix}{suffix}.pkl')
+    for threshold_days, metrics in result['test_metrics'].items():
+        filename = str(RESULTS_DIR / f'results_{threshold_days}d_{loss_suffix}{suffix}.pkl')
         with open(filename, 'wb') as f:
             pl.dump(
                 {
-                    **result,
-                    'curve_output_dir': os.path.join(output_dir, f'{t}d'),
+                    'selection': result['selection'],
+                    'winner': result['winner'],
+                    'test_metrics': metrics,
+                    'thresholds': result['thresholds'],
+                    'hp_epochs': hp_epochs,
+                    'train_epochs': train_epochs,
                     'loss_type': loss_name,
-                    'gamma': gamma if use_focal_loss else None,
-                    'thresholds': thresholds,
+                    'curve_output_dir': output_dir,
+                    'class_curves': result['class_curves'],
                 },
                 f,
             )
         tprint(f'Saved: {filename}')
-    tprint(f'Saved curves: {output_dir}/')
 
-    return results
+    return result

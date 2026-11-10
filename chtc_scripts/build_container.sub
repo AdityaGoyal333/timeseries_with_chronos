@@ -1,7 +1,15 @@
-shell =  apptainer build chronos.sif chronos.def
+# Build chronos5.sif on an execute node: chronos4 plus wandb.
+# The new image returns here. Move it onto staging yourself:
+#   mv chronos5.sif /staging/a/agoyal33/chronos5.sif
+
+shell = apptainer build chronos5.sif chronos5.def
 
 should_transfer_files = YES
-transfer_input_files = /home/agoyal33/timeseries_with_chronos/requirements.yml, /home/agoyal33/timeseries_with_chronos/chtc_scripts/chronos.def
+
+# chronos4.sif is the base image. chronos5.def installs wandb into it.
+# requirements.yml is not an input: this def does not read it.
+transfer_input_files = osdf:///chtc/staging/a/agoyal33/chronos4.sif, /home/agoyal33/timeseries_with_chronos/chtc_scripts/chronos5.def
+
 
 # Logs
 output = logs/gpu_$(Cluster)_$(Process).out
@@ -11,7 +19,8 @@ log    = logs/gpu_$(Cluster)_$(Process).log
 # Other resources
 request_cpus   = 1
 request_memory = 10GB
-request_disk   = 30GB
+# chronos4 (7.1GB) + unpacked build sandbox + chronos5.sif
+request_disk   = 60GB
 
 
 queue 1

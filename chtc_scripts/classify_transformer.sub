@@ -3,18 +3,20 @@
 # That folder sits next to results/. The job returns it, so the MLP plots stay put.
 # unzip_data.sh moves the four staging patch files into data/download/patch_embeddings.
 # clean_data.sh deletes data/download after training. The roster stays in the repo.
+# Sweep flags match the MLP concat command. Stage 1 is --hp-epochs. The refit is --train-epochs.
 
 stream_output = True
 stream_error  = True
 
-shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results_transformerclassifier && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/transformer_classifier.py --output-dir timeseries_with_chronos/results_transformerclassifier && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results_transformerclassifier && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/transformer_classifier.py --alpha 0.90 0.95 --gamma 5 --lr 0.0006 --l2 0.0001 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 100 --output-dir timeseries_with_chronos/results_transformerclassifier && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
 
-container_image = osdf:///chtc/staging/a/agoyal33/chronos4.sif
+container_image = osdf:///chtc/staging/a/agoyal33/chronos5.sif
 
 gpus_maximum_capability = 9.0
 should_transfer_files = YES
 # Roster is in the repo. The four patch files come from staging and are not vitals.
-transfer_input_files = /home/agoyal33/timeseries_with_chronos, osdf:///chtc/staging/a/agoyal33/seasonal.npy, osdf:///chtc/staging/a/agoyal33/seasonal_index.pkl, osdf:///chtc/staging/a/agoyal33/fine_grained.npy, osdf:///chtc/staging/a/agoyal33/fine_grained_index.pkl
+# A directory transfer skips dotfiles, so the key file has to be named on its own.
+transfer_input_files = /home/agoyal33/timeseries_with_chronos, /home/agoyal33/timeseries_with_chronos/.env, osdf:///chtc/staging/a/agoyal33/seasonal.npy, osdf:///chtc/staging/a/agoyal33/seasonal_index.pkl, osdf:///chtc/staging/a/agoyal33/fine_grained.npy, osdf:///chtc/staging/a/agoyal33/fine_grained_index.pkl
 
 transfer_output_files = timeseries_with_chronos/results_transformerclassifier
 
@@ -23,11 +25,13 @@ error  = /home/agoyal33/condor_logs/transformer_$(Cluster)_$(Process).err
 log    = /home/agoyal33/condor_logs/transformer_$(Cluster)_$(Process).log
 
 request_gpus = 1
-request_cpus   = 2
-request_memory = 16GB
-# Seasonal array is about 8GB and fine-grained about 31GB, plus the repo.
-request_disk   = 80GB
+request_cpus   = 12
+request_memory = 20GB
+request_disk   = 100GB
 
 +WantGPULab = true
++GPUJobLength = "long"
+
+gpus_minimum_memory = 30000
 
 queue 1

@@ -16,3 +16,4 @@ experiment_files/*focal
 /data
 *.parquet
 logs/
+.env

@@ -1,0 +1,45 @@
+# train_classifier, labelled vectors from the staged .npy files (last patch).
+# unzip_data.sh moves the four patch files into data/download/patch_embeddings.
+# clean_data.sh deletes data/download after the job.
+# Labelled only. There is no site .npy, so this job does not take --sites.
+# Artifacts go to timeseries_with_chronos/results/results_mlp_npy/.
+
+stream_output = True
+stream_error  = True
+
+# Labelled sweeps add --l2 0.001 0.005 0.01. That is Adam weight decay on every parameter.
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results/results_mlp_npy && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/train_classifier_npy.py --head singular --mode seasonal --multi-threshold --alpha 0.60 0.70 0.80 0.90 --gamma 0 0.5 1 2 3 5 --lr 0.0003 0.0006 0.001 --l2 0.001 0.005 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50 && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results/results_mlp_npy && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/train_classifier_npy.py --head singular --mode fine_grained --multi-threshold --alpha 0.60 0.70 0.80 0.90 --gamma 0 0.5 1 2 3 5 --lr 0.0003 0.0006 0.001 --l2 0.001 0.005 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50 && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results/results_mlp_npy && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/train_classifier_npy.py --head concat --multi-threshold --alpha 0.60 0.70 0.80 0.90 --gamma 0 0.5 1 2 3 5 --lr 0.0003 0.0006 0.001 --l2 0.001 0.005 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50 && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# One model per horizon. Same last-patch vectors.
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results/results_mlp_npy && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/train_classifier_npy.py --head singular --mode seasonal --alpha 0.60 0.70 0.80 0.90 --gamma 0 0.5 1 2 3 5 --lr 0.0003 0.0006 0.001 --l2 0.001 0.005 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50 && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results/results_mlp_npy && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/train_classifier_npy.py --head singular --mode fine_grained --alpha 0.60 0.70 0.80 0.90 --gamma 0 0.5 1 2 3 5 --lr 0.0003 0.0006 0.001 --l2 0.001 0.005 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50 && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results/results_mlp_npy && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/train_classifier_npy.py --head concat --alpha 0.60 0.70 0.80 0.90 --gamma 0 0.5 1 2 3 5 --lr 0.0003 0.0006 0.001 --l2 0.001 0.005 0.01 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50 && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+
+container_image =  osdf:///chtc/staging/a/agoyal33/chronos5.sif
+
+gpus_maximum_capability = 9.0
+should_transfer_files = YES
+transfer_input_files = /home/agoyal33/timeseries_with_chronos, /home/agoyal33/timeseries_with_chronos/.env, osdf:///chtc/staging/a/agoyal33/death_gap_results_updated.parquet, osdf:///chtc/staging/a/agoyal33/seasonal.npy, osdf:///chtc/staging/a/agoyal33/seasonal_index.pkl, osdf:///chtc/staging/a/agoyal33/fine_grained.npy, osdf:///chtc/staging/a/agoyal33/fine_grained_index.pkl
+
+transfer_output_files = timeseries_with_chronos/results/results_mlp_npy
+
+# Logs
+output = /home/agoyal33/condor_logs/mlp_npy_$(Cluster)_$(Process).out
+error  = /home/agoyal33/condor_logs/mlp_npy_$(Cluster)_$(Process).err
+log    = /home/agoyal33/condor_logs/mlp_npy_$(Cluster)_$(Process).log
+
+# GPU
+request_gpus = 1
+
+# Other resources
+request_cpus   = 8
+request_memory = 40GB
+request_disk   = 100GB
+
+# CHTC GPU settings
++WantGPULab = true
+
+queue 1
