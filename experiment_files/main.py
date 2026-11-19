@@ -23,9 +23,11 @@ Commands
       (eval stays labeled). Concat ignores --mode.
       --multi-threshold trains ONE MLP for all THRESHOLDS_DAYS (one-hot
       threshold code appended to each embedding). Labelled only.
-      Labelled runs sweep --alpha x --gamma x --lr x --l2 on train babies for
-      --hp-epochs, refit the winner on train+val for --train-epochs, and
-      score the remaining folds once. Folds are baby groups.
+      Labelled runs sweep --alpha x --gamma x --lr x --l2 x --hidden on train
+      babies for --hp-epochs, refit the winner on train+val for --train-epochs,
+      and score the remaining folds once. Folds are baby groups.
+      --hidden is required there. One value is 2056,1290,34. A space starts the
+      next architecture. Site and unlabeled jobs do not take --hidden.
 
 Outputs (via callees; paths from repo root via __file__, not cwd)
 --------------------------------------------------------
@@ -482,6 +484,25 @@ def run_classify(head, binning_mode, use_focal_loss, include_labeled=True, sites
     tprint("=" * 100 + "\n")
 
 
+def _parse_hidden(text):
+    """'2056,1290,34' is one architecture. Each number is one hidden width."""
+    parts = [part.strip() for part in str(text).split(',')]
+    if not parts or any(part == '' for part in parts):
+        raise argparse.ArgumentTypeError(
+            f'{text!r} must be comma-separated widths, for example 1024,1024,512'
+        )
+    widths = []
+    for part in parts:
+        try:
+            width = int(part)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f'{text!r} must be comma-separated integers') from None
+        if width < 1:
+            raise argparse.ArgumentTypeError(f'hidden width {width} must be >= 1')
+        widths.append(width)
+    return tuple(widths)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="NICU mortality prediction pipeline")
     sub = parser.add_subparsers(dest='command', required=True)
@@ -500,6 +521,10 @@ if __name__ == "__main__":
     p_cls.add_argument('--alpha', type=float, nargs='+', default=None, help='Focal alpha values to try')
     p_cls.add_argument('--gamma', type=float, nargs='+', default=None, help='Focal gamma values to try')
     p_cls.add_argument('--lr', type=float, nargs='+', required=True, help='Learning rates to try')
+    p_cls.add_argument(
+        '--hidden', type=_parse_hidden, nargs='+', default=None,
+        help='Architectures to try. One architecture is 2056,1290,34. A space starts the next one. Required for labelled data.',
+    )
     p_cls.add_argument(
         '--l2', type=float, nargs='+', required=True,
         help='Adam weight decay. L2 on every parameter. One value on site jobs, a list on labelled sweeps.',
@@ -544,6 +569,26 @@ if __name__ == "__main__":
             parser.error('classify focal loss needs --gamma')
         if args.ce and args.alpha:
             parser.error('classify --ce does not take --alpha')
+        # Site and unlabeled jobs keep the fixed 1024, 1024, 512 network.
+        labelled_only = include_labeled and not sites
+        if labelled_only and not args.hidden:
+            parser.error('classify on labelled data needs --hidden, for example --hidden 1024,1024,512')
+        if args.hidden and not labelled_only:
+            parser.error('classify --hidden is only for labelled data, not --sites or --no-labeled')
+        hiddens = args.hidden
+        sweep = {
+            'alphas': args.alpha,
+            'gammas': args.gamma,
+            'lrs': args.lr,
+            'l2s': args.l2,
+            'n_folds': args.folds,
+            'n_train_folds': args.train_folds,
+            'n_val_folds': args.val_folds,
+            'hp_epochs': args.hp_epochs,
+            'train_epochs': args.train_epochs,
+        }
+        if hiddens is not None:
+            sweep['hiddens'] = hiddens
         run_classify(
             head=args.head,
             binning_mode=args.mode,
@@ -551,15 +596,5 @@ if __name__ == "__main__":
             include_labeled=include_labeled,
             sites=sites,
             multi_threshold=args.multi_threshold,
-            sweep={
-                'alphas': args.alpha,
-                'gammas': args.gamma,
-                'lrs': args.lr,
-                'l2s': args.l2,
-                'n_folds': args.folds,
-                'n_train_folds': args.train_folds,
-                'n_val_folds': args.val_folds,
-                'hp_epochs': args.hp_epochs,
-                'train_epochs': args.train_epochs,
-            },
+            sweep=sweep,
         )

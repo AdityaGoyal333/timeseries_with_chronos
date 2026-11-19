@@ -12,7 +12,8 @@ Called from main.classify via train_and_save_results. Artifact suffix
 comes from classify (seasonal='', FG=_fine_grained, concat=_concat, mix).
 
 classify --multi-threshold calls train_and_save_results_multi_threshold:
-ONE model, input = embedding plus a one-hot threshold code. Labelled only.
+ONE model, one window, three ordered logits. Labelled only. The horizon
+is not an input.
 
 Outputs
 -------
@@ -126,28 +127,54 @@ def _twice_capped(positive_rate):
 
 
 class Classifier(nn.Module):
-    """MLP head: embedding dim → 512 → 256 → 1 logit."""
+    """MLP head: embedding dim → hidden widths → 1 logit, or 3 ordered logits.
 
-    def __init__(self, dim, hidden=1024, positive_ratio=None):
-        """Build the MLP; optional last-layer bias from train-fold prevalence."""
+    Site and k-fold jobs do not take --hidden, so they keep 1024, 1024, 512.
+    Multi-threshold sets n_outputs=3. Those three numbers stay in horizon order.
+    """
+
+    def __init__(self, dim, hidden_sizes=(1024, 1024, 512), positive_ratio=None, n_outputs=1):
+        """Build the MLP. hidden_sizes is one architecture, for example (2056, 1290, 34)."""
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(dim, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, hidden // 2),
-            nn.ReLU(),
-            nn.Linear(hidden // 2, 1),
-        )
+        if n_outputs not in (1, 3):
+            raise ValueError('n_outputs must be 1 or 3')
+        widths = [int(width) for width in hidden_sizes]
+        if not widths or any(width < 1 for width in widths):
+            raise ValueError(f'hidden widths must be positive integers, got {hidden_sizes}')
+        layers = []
+        in_dim = dim
+        for width in widths:
+            layers.append(nn.Linear(in_dim, width))
+            layers.append(nn.ReLU())
+            in_dim = width
+        # The last layer has no ReLU. The loss reads the logit.
+        layers.append(nn.Linear(in_dim, n_outputs))
+        self.net = nn.Sequential(*layers)
+        self.n_outputs = n_outputs
         # Bias init matches train-fold prevalence so the first logit is not ~0.5.
+        # For three horizons only z3 is shifted. z5 and z7 stay 0, so the gaps
+        # start at ln 2 and 2 ln 2.
         if positive_ratio is not None:
             with torch.no_grad():
-                self.net[-1].bias.fill_(_output_bias_from_prevalence(positive_ratio))
+                bias = _output_bias_from_prevalence(positive_ratio)
+                if n_outputs == 1:
+                    self.net[-1].bias.fill_(bias)
+                else:
+                    self.net[-1].bias.zero_()
+                    self.net[-1].bias[0] = bias
 
     def forward(self, x):
-        """Logits of shape (batch,). squeeze(-1) keeps dim when batch_size == 1."""
-        return self.net(x.view(x.size(0), -1)).squeeze(-1)
+        """One logit (batch,) or three ordered logits (batch, 3)."""
+        raw = self.net(x.view(x.size(0), -1))
+        if self.n_outputs == 1:
+            # squeeze(-1) keeps dim when batch_size == 1.
+            return raw.squeeze(-1)
+        # s3 < s5 < s7 because softplus is positive. A baby can still change
+        # rank across horizons, since each baby has its own gaps.
+        s3 = raw[:, 0]
+        s5 = s3 + nn.functional.softplus(raw[:, 1])
+        s7 = s5 + nn.functional.softplus(raw[:, 2])
+        return torch.stack((s3, s5, s7), dim=1)
 
 
 
@@ -160,14 +187,27 @@ class UniformClassBatchSampler(Sampler):
     incomparable, so the fractional part of k is chosen once per sampler.
     """
 
-    def __init__(self, labels, batch_size, positive_copies=2):
-        """Index each class once. The extra positives for a fractional k stay frozen."""
+    def __init__(self, labels, batch_size, positive_copies=2, seat_share=None):
+        """Index each class once. The extra positives for a fractional k stay frozen.
+
+        seat_share is the multi-threshold path. Labels are then (windows, 3).
+        Each window is taken once, and a label-1 window has any bit equal to 1.
+        """
         if batch_size < 1:
             raise ValueError('batch_size must be positive')
         if positive_copies < 0:
             raise ValueError('positive_copies must be >= 0')
         self.labels = np.asarray(labels)
         self.batch_size = int(batch_size)
+        self.seat_share = None if seat_share is None else float(seat_share)
+        if self.labels.ndim == 2:
+            if self.seat_share is None:
+                raise ValueError('bit labels need seat_share')
+            self.positive_copies = 1.0
+            self.positive_indices = np.where(self.labels.sum(axis=1) > 0)[0]
+            self.negative_indices = np.where(self.labels.sum(axis=1) == 0)[0]
+            self.extra_positive_indices = np.array([], dtype=np.int64)
+            return
         self.positive_copies = float(positive_copies)
         self.positive_indices = np.where(self.labels == 1)[0]
         self.negative_indices = np.where(self.labels == 0)[0]
@@ -210,12 +250,22 @@ class UniformClassBatchSampler(Sampler):
         return len(self._positive_multiset()) / total
 
     def _quotas(self, n_pos_copies, n_neg):
-        """Seats per full batch. Keep both classes present when the batch can hold them."""
+        """Seats per full batch. Keep both classes present when the batch can hold them.
+
+        seat_share replaces the list ratio. It is min(2p, 1), where p is the
+        training split's positive-bit ratio. A share that rounds to 0 or to
+        the whole batch falls through to one plain pass.
+        """
         if n_pos_copies == 0 or n_neg == 0 or self.batch_size == 1:
             return None
-        ratio = n_pos_copies / (n_pos_copies + n_neg)
-        n_pos_seats = int(round(ratio * self.batch_size))
-        n_pos_seats = min(max(n_pos_seats, 1), self.batch_size - 1)
+        if self.seat_share is None:
+            ratio = n_pos_copies / (n_pos_copies + n_neg)
+            n_pos_seats = int(round(ratio * self.batch_size))
+            n_pos_seats = min(max(n_pos_seats, 1), self.batch_size - 1)
+            return n_pos_seats, self.batch_size - n_pos_seats
+        n_pos_seats = int(round(self.seat_share * self.batch_size))
+        if n_pos_seats <= 0 or n_pos_seats >= self.batch_size:
+            return None
         return n_pos_seats, self.batch_size - n_pos_seats
 
     def _epoch_batches(self):
@@ -1437,8 +1487,12 @@ def role_indices(folds, n_train_folds, n_val_folds):
     return train_idx, val_idx, test_idx
 
 
-def iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss):
-    """Each yielded point is one sweep candidate. Cross-entropy has no alpha or gamma."""
+def iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss, hiddens=None):
+    """Each yielded point is one sweep candidate. Cross-entropy has no alpha or gamma.
+
+    hiddens is a list of architectures. Each one is a tuple of hidden widths.
+    Omit it and the yield stays (alpha, gamma, lr, l2), which the transformer uses.
+    """
     lrs = [float(lr) for lr in (lrs or [])]
     l2s = [float(value) for value in (l2s or [])]
     if not lrs:
@@ -1447,9 +1501,23 @@ def iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss):
         raise ValueError('pass at least one --l2')
     if any(value < 0 for value in l2s):
         raise ValueError('--l2 must be >= 0')
+    specs = None
+    if hiddens is not None:
+        specs = []
+        for item in hiddens:
+            widths = tuple(int(width) for width in item)
+            if not widths or any(width < 1 for width in widths):
+                raise ValueError(f'hidden architecture {item} needs positive widths')
+            specs.append(widths)
+        if not specs:
+            raise ValueError('pass at least one --hidden architecture')
     if not use_focal_loss:
-        for lr, l2 in itertools.product(lrs, l2s):
-            yield None, None, lr, l2
+        if specs is None:
+            for lr, l2 in itertools.product(lrs, l2s):
+                yield None, None, lr, l2
+            return
+        for lr, l2, hidden in itertools.product(lrs, l2s, specs):
+            yield None, None, lr, l2, hidden
         return
     alphas = [float(alpha) for alpha in (alphas or [])]
     gammas = [float(gamma) for gamma in (gammas or [])]
@@ -1457,7 +1525,11 @@ def iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss):
         raise ValueError('focal loss needs --alpha; there is no default')
     if not gammas:
         raise ValueError('focal loss needs --gamma')
-    yield from itertools.product(alphas, gammas, lrs, l2s)
+    if specs is None:
+        yield from itertools.product(alphas, gammas, lrs, l2s)
+        return
+    for alpha, gamma, lr, l2, hidden in itertools.product(alphas, gammas, lrs, l2s, specs):
+        yield alpha, gamma, lr, l2, hidden
 
 
 def _one_gap_triple(alphas, gammas, lrs, l2s, use_focal_loss):
@@ -1466,6 +1538,20 @@ def _one_gap_triple(alphas, gammas, lrs, l2s, use_focal_loss):
     if len(triples) != 1:
         raise ValueError('unlabeled training takes one alpha, one gamma, one lr, and one l2')
     return triples[0]
+
+
+def _split_candidate(candidate):
+    """(alpha, gamma, lr, l2), plus hidden widths when this sweep varies the MLP."""
+    alpha, gamma, lr, l2 = candidate[:4]
+    hidden = candidate[4] if len(candidate) > 4 else None
+    return alpha, gamma, lr, l2, hidden
+
+
+def _candidate_row(alpha, gamma, lr, l2, hidden, val_loss):
+    row = {'alpha': alpha, 'gamma': gamma, 'lr': lr, 'l2': l2, 'val_loss': val_loss}
+    if hidden is not None:
+        row['hidden'] = tuple(hidden)
+    return row
 
 
 def select_hparams(candidates, score_fn):
@@ -1477,18 +1563,28 @@ def select_hparams(candidates, score_fn):
     """
     candidates = list(candidates)
     if len(candidates) == 1:
-        alpha, gamma, lr, l2 = candidates[0]
-        row = {'alpha': alpha, 'gamma': gamma, 'lr': lr, 'l2': l2, 'val_loss': None}
-        tprint(f'  one setting alpha={alpha} gamma={gamma} lr={lr} l2={l2}; skip train/val')
-        return row, [row]
+        alpha, gamma, lr, l2, hidden = _split_candidate(candidates[0])
+        hidden_text = '' if hidden is None else f' hidden={list(hidden)}'
+        tprint(
+            f'  one setting alpha={alpha} gamma={gamma} lr={lr} l2={l2}{hidden_text}; skip train/val'
+        )
+        return _candidate_row(alpha, gamma, lr, l2, hidden, None), [
+            _candidate_row(alpha, gamma, lr, l2, hidden, None)
+        ]
     best = None
     tried = []
-    for alpha, gamma, lr, l2 in candidates:
-        val_loss = float(score_fn(alpha, gamma, lr, l2))
-        row = {'alpha': alpha, 'gamma': gamma, 'lr': lr, 'l2': l2, 'val_loss': val_loss}
+    for candidate in candidates:
+        alpha, gamma, lr, l2, hidden = _split_candidate(candidate)
+        if hidden is None:
+            val_loss = float(score_fn(alpha, gamma, lr, l2))
+        else:
+            val_loss = float(score_fn(alpha, gamma, lr, l2, hidden))
+        row = _candidate_row(alpha, gamma, lr, l2, hidden, val_loss)
         tried.append(row)
+        hidden_text = '' if hidden is None else f' hidden={list(hidden)}'
         tprint(
-            f'  candidate alpha={alpha} gamma={gamma} lr={lr} l2={l2} val_loss={val_loss:.6f}'
+            f'  candidate alpha={alpha} gamma={gamma} lr={lr} l2={l2}{hidden_text} '
+            f'val_loss={val_loss:.6f}'
         )
         if best is None or val_loss < best['val_loss']:
             best = row
@@ -1633,13 +1729,21 @@ def _spaced_indices(n, cap, force=()):
     return np.array(sorted(i for i in keep if 0 <= i < n), dtype=int)
 
 
-def _setting_token(use_focal_loss, alpha, gamma, lr, l2):
-    """File token. .6g keeps 0.0003 and 0.0006, and 0.001 and 0.005, distinct."""
+def _setting_token(use_focal_loss, alpha, gamma, lr, l2, hidden=None):
+    """File token. .6g keeps 0.0003 and 0.0006, and 0.001 and 0.005, distinct.
+
+    The widths are in the name so two architectures with the same other
+    settings do not write the same file or the same wandb run.
+    """
     lr_token = f'{float(lr):.6g}'
     l2_token = f'{float(l2):.6g}'
     if not use_focal_loss:
-        return f'ce_lr{lr_token}_l2{l2_token}'
-    return f'a{float(alpha):.6g}_g{float(gamma):.6g}_lr{lr_token}_l2{l2_token}'
+        token = f'ce_lr{lr_token}_l2{l2_token}'
+    else:
+        token = f'a{float(alpha):.6g}_g{float(gamma):.6g}_lr{lr_token}_l2{l2_token}'
+    if hidden:
+        token += '_h' + '-'.join(str(int(width)) for width in hidden)
+    return token
 
 
 def _rows_weighted(points, value_key):
@@ -2220,6 +2324,7 @@ def _wandb_log_cdfs(cdf_by_day):
 def _wandb_config(
     alpha, gamma, lr, l2, use_focal_loss, threshold_days, positive_copies,
     hp_epochs=None, train_epochs=None, n_folds=None, n_train_folds=None, n_val_folds=None,
+    hidden=None,
 ):
     config = {
         'alpha': alpha,
@@ -2230,6 +2335,8 @@ def _wandb_config(
         'threshold_days': threshold_days,
         'positive_copies': positive_copies,
     }
+    if hidden is not None:
+        config['hidden'] = [int(width) for width in hidden]
     for key, value in (
         ('hp_epochs', hp_epochs), ('train_epochs', train_epochs),
         ('n_folds', n_folds), ('n_train_folds', n_train_folds), ('n_val_folds', n_val_folds),
@@ -2243,7 +2350,7 @@ def _fit_mlp(
     train_x, train_y, epochs, batch_size, lr, device,
     use_focal_loss, alpha, gamma, positive_copies, val_x=None, val_y=None,
     eval_horizon=None, threshold_days=None, keep_cdf=False, log_prefix='val',
-    weight_decay=0.0,
+    weight_decay=0.0, hidden_sizes=None,
 ):
     """Train on train_x. The returned loss is the pooled eval mean at the last epoch.
 
@@ -2254,9 +2361,28 @@ def _fit_mlp(
         alpha = _require_focal_alpha(alpha)
     if val_x is not None and threshold_days is None:
         raise ValueError('threshold_days is required to score an eval set')
-    sampler = UniformClassBatchSampler(train_y, batch_size, positive_copies=positive_copies)
+    ordered = np.asarray(train_y).ndim == 2
+    if not hidden_sizes:
+        raise ValueError('hidden_sizes is required')
+    if ordered:
+        # p is this split's bits only. Full batches reserve min(2p, 1) label-1 seats.
+        bit_p = float(np.mean(train_y))
+        seat_share = min(2.0 * bit_p, 1.0)
+        tprint(
+            f'Bit ratio {bit_p:.4f} | full-batch label-1 share {seat_share:.4f} | each window once'
+        )
+        sampler = UniformClassBatchSampler(train_y, batch_size, seat_share=seat_share)
+        model = Classifier(
+            train_x.shape[1], hidden_sizes=hidden_sizes, positive_ratio=bit_p, n_outputs=3,
+        ).to(device)
+        if val_y is not None:
+            eval_horizon = np.tile(np.arange(val_y.shape[1], dtype=np.int64), len(val_y))
+    else:
+        sampler = UniformClassBatchSampler(train_y, batch_size, positive_copies=positive_copies)
+        model = Classifier(
+            train_x.shape[1], hidden_sizes=hidden_sizes, positive_ratio=float(np.mean(train_y)),
+        ).to(device)
     train_loader = DataLoader(EmbeddingDataset(train_x, train_y), batch_sampler=sampler)
-    model = Classifier(train_x.shape[1], positive_ratio=float(np.mean(train_y))).to(device)
     # weight_decay adds λw to the gradient: L2 on every parameter, including bias.
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     history, train_history = [], []
@@ -2294,6 +2420,23 @@ def _metric_scalars(result):
     return {name: float(result[name]) for name in names}
 
 
+def _metrics_from_scores(labels, probs):
+    """Same scalars as _evaluate, from one horizon's bits."""
+    labels = np.asarray(labels, dtype=int)
+    probs = np.asarray(probs, dtype=float)
+    preds = (probs >= DECISION_THRESHOLD).astype(int)
+    has_both = len(np.unique(labels)) > 1
+    return {
+        'accuracy': float(accuracy_score(labels, preds)),
+        'precision': float(precision_score(labels, preds, zero_division=0)),
+        'recall': float(recall_score(labels, preds, zero_division=0)),
+        'f1': float(f1_score(labels, preds, zero_division=0)),
+        'auc': float(roc_auc_score(labels, probs) if has_both else float('nan')),
+        'average_precision': float(average_precision_score(labels, probs) if has_both else float('nan')),
+        'prevalence': float(labels.mean()) if len(labels) else float('nan'),
+    }
+
+
 def _holdout_roles(baby_ids, strata, n_folds, n_train_folds, n_val_folds):
     folds = group_folds(baby_ids, strata, n_folds)
     train_idx, val_idx, test_idx = role_indices(folds, n_train_folds, n_val_folds)
@@ -2309,20 +2452,22 @@ def holdout_labelled(
     mat, labels, baby_ids, alphas, gammas, lrs, l2s,
     n_folds, n_train_folds, n_val_folds, hp_epochs, train_epochs,
     batch_size, device, use_focal_loss, positive_copies,
-    output_dir=None, threshold_days=None,
+    output_dir=None, threshold_days=None, hiddens=None,
 ):
     """Sweep on train/val, refit on train+val, score test once."""
+    if not hiddens:
+        raise ValueError('labelled sweep needs --hidden, for example --hidden 1024,1024,512')
     y = np.asarray(labels, dtype=int)
     train_idx, val_idx, test_idx = _holdout_roles(baby_ids, y, n_folds, n_train_folds, n_val_folds)
     val_curves = []
 
-    def score(alpha, gamma, lr, l2):
-        token = _setting_token(use_focal_loss, alpha, gamma, lr, l2)
+    def score(alpha, gamma, lr, l2, hidden):
+        token = _setting_token(use_focal_loss, alpha, gamma, lr, l2, hidden)
         _wandb_open(
             output_dir, 'sweep', token,
             _wandb_config(
                 alpha, gamma, lr, l2, use_focal_loss, threshold_days, positive_copies,
-                hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds,
+                hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds, hidden,
             ),
         )
         try:
@@ -2330,6 +2475,7 @@ def holdout_labelled(
                 mat[train_idx], y[train_idx], hp_epochs, batch_size, lr, device,
                 use_focal_loss, alpha, gamma, positive_copies, mat[val_idx], y[val_idx],
                 threshold_days=threshold_days, log_prefix='val', weight_decay=l2,
+                hidden_sizes=hidden,
             )
             val_curves.append(_history_record(alpha, gamma, lr, history))
             _emit_holdout_figures(
@@ -2339,21 +2485,24 @@ def holdout_labelled(
         finally:
             _wandb_close()
 
-    winner, tried = select_hparams(iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss), score)
+    winner, tried = select_hparams(
+        iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss, hiddens), score,
+    )
     tprint(
         f"Winner alpha={winner['alpha']} gamma={winner['gamma']} lr={winner['lr']} "
-        f"l2={winner['l2']} val_loss={winner['val_loss']}"
+        f"l2={winner['l2']} hidden={list(winner['hidden'])} val_loss={winner['val_loss']}"
     )
     fit_idx = np.concatenate([train_idx, val_idx])
     # Test curves start here, after the winner is fixed. They do not choose it.
     refit_token = 'refit_' + _setting_token(
-        use_focal_loss, winner['alpha'], winner['gamma'], winner['lr'], winner['l2'],
+        use_focal_loss, winner['alpha'], winner['gamma'], winner['lr'], winner['l2'], winner['hidden'],
     )
     _wandb_open(
         output_dir, 'refit', refit_token,
         _wandb_config(
             winner['alpha'], winner['gamma'], winner['lr'], winner['l2'], use_focal_loss, threshold_days,
             positive_copies, hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds,
+            winner['hidden'],
         ),
     )
     try:
@@ -2361,7 +2510,7 @@ def holdout_labelled(
             mat[fit_idx], y[fit_idx], train_epochs, batch_size, winner['lr'], device,
             use_focal_loss, winner['alpha'], winner['gamma'], positive_copies,
             mat[test_idx], y[test_idx], threshold_days=threshold_days, keep_cdf=True, log_prefix='test',
-            weight_decay=winner['l2'],
+            weight_decay=winner['l2'], hidden_sizes=winner['hidden'],
         )
         _emit_holdout_figures(
             'test', test_history, train_history, pooled_train, pooled_eval, cdf_by_day, last_eval,
@@ -2394,40 +2543,44 @@ def holdout_multi(
     emb, labels_by_threshold, baby_ids, alphas, gammas, lrs, l2s,
     n_folds, n_train_folds, n_val_folds, hp_epochs, train_epochs,
     batch_size, device, use_focal_loss, positive_copies, output_dir=None,
+    hiddens=None,
 ):
     """Same holdout as one horizon. The val loss pools every horizon's rows."""
+    if not hiddens:
+        raise ValueError('labelled sweep needs --hidden, for example --hidden 1024,1024,512')
     thresholds = sorted(labels_by_threshold)
     Y = np.stack([np.asarray(labels_by_threshold[t], dtype=int) for t in thresholds], axis=1)
     if np.any(np.diff(Y, axis=1) < 0):
         raise ValueError('Labels must be nested: positive at one threshold implies positive at every longer one.')
-    codes = np.eye(len(thresholds), dtype=np.float32)
     # Stratify on how many horizons are positive, same rule as the old multi split.
     train_idx, val_idx, test_idx = _holdout_roles(
         baby_ids, Y.sum(axis=1), n_folds, n_train_folds, n_val_folds,
     )
 
     def matrices(idx):
-        return _expand_by_threshold(emb, Y, idx, codes)
+        # One row per window. Columns of Y are 3, 5, and 7 days. No horizon code.
+        return emb[idx], Y[idx]
 
     val_curves = []
 
-    def score(alpha, gamma, lr, l2):
-        token = _setting_token(use_focal_loss, alpha, gamma, lr, l2)
+    def score(alpha, gamma, lr, l2, hidden):
+        # _ord marks the ordered three-logit head, so the display name is not the old one-hot run.
+        token = _setting_token(use_focal_loss, alpha, gamma, lr, l2, hidden) + '_ord'
         _wandb_open(
             output_dir, 'sweep', token,
             _wandb_config(
                 alpha, gamma, lr, l2, use_focal_loss, thresholds, positive_copies,
-                hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds,
+                hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds, hidden,
             ),
         )
         try:
-            train_x, train_y, _ = matrices(train_idx)
-            val_x, val_y, val_thr = matrices(val_idx)
+            train_x, train_y = matrices(train_idx)
+            val_x, val_y = matrices(val_idx)
             _, val_loss, history, cdf_by_day, last_eval, train_history, pooled_train, pooled_eval = _fit_mlp(
                 train_x, train_y, hp_epochs, batch_size, lr, device,
                 use_focal_loss, alpha, gamma, positive_copies, val_x, val_y,
-                eval_horizon=val_thr, threshold_days=thresholds, log_prefix='val',
-                weight_decay=l2,
+                threshold_days=thresholds, log_prefix='val',
+                weight_decay=l2, hidden_sizes=hidden,
             )
             val_curves.append(_history_record(alpha, gamma, lr, history))
             _emit_holdout_figures(
@@ -2437,31 +2590,35 @@ def holdout_multi(
         finally:
             _wandb_close()
 
-    winner, tried = select_hparams(iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss), score)
+    winner, tried = select_hparams(
+        iter_hparams(alphas, gammas, lrs, l2s, use_focal_loss, hiddens), score,
+    )
     tprint(
         f"Winner alpha={winner['alpha']} gamma={winner['gamma']} lr={winner['lr']} "
-        f"l2={winner['l2']} val_loss={winner['val_loss']}"
+        f"l2={winner['l2']} hidden={list(winner['hidden'])} val_loss={winner['val_loss']}"
     )
     fit_idx = np.concatenate([train_idx, val_idx])
-    fit_x, fit_y, _ = matrices(fit_idx)
-    test_x, test_y, test_thr = matrices(test_idx)
+    fit_x, fit_y = matrices(fit_idx)
+    test_x, test_y = matrices(test_idx)
     # Test curves start here, after the winner is fixed. They do not choose it.
     refit_token = 'refit_' + _setting_token(
-        use_focal_loss, winner['alpha'], winner['gamma'], winner['lr'], winner['l2'],
-    )
+        use_focal_loss, winner['alpha'], winner['gamma'], winner['lr'], winner['l2'], winner['hidden'],
+    ) + '_ord'
     _wandb_open(
         output_dir, 'refit', refit_token,
         _wandb_config(
             winner['alpha'], winner['gamma'], winner['lr'], winner['l2'], use_focal_loss, thresholds,
             positive_copies, hp_epochs, train_epochs, n_folds, n_train_folds, n_val_folds,
+            winner['hidden'],
         ),
     )
     try:
-        model, _, test_history, cdf_by_day, last_eval, train_history, pooled_train, pooled_eval = _fit_mlp(
+        _model, _, test_history, cdf_by_day, last_eval, train_history, pooled_train, pooled_eval = _fit_mlp(
             fit_x, fit_y, train_epochs, batch_size, winner['lr'], device,
             use_focal_loss, winner['alpha'], winner['gamma'], positive_copies,
-            test_x, test_y, eval_horizon=test_thr, threshold_days=thresholds,
+            test_x, test_y, threshold_days=thresholds,
             keep_cdf=True, log_prefix='test', weight_decay=winner['l2'],
+            hidden_sizes=winner['hidden'],
         )
         _emit_holdout_figures(
             'test', test_history, train_history, pooled_train, pooled_eval, cdf_by_day, last_eval,
@@ -2470,13 +2627,10 @@ def holdout_multi(
         _wandb_close()
     per_threshold = {}
     for column, threshold_days in enumerate(thresholds):
-        rows = test_thr == column
-        test_eval = _evaluate(
-            model,
-            DataLoader(EmbeddingDataset(test_x[rows], test_y[rows]), batch_size=batch_size),
-            device,
+        mask = last_eval['horizon'] == column
+        per_threshold[threshold_days] = _metrics_from_scores(
+            last_eval['labels'][mask], last_eval['probs'][mask],
         )
-        per_threshold[threshold_days] = _metric_scalars(test_eval)
         tprint(f'  test {threshold_days}d average_precision={per_threshold[threshold_days]["average_precision"]:.4f}')
     return {
         'selection': tried,
@@ -2521,6 +2675,7 @@ def train_and_save_results(
     n_val_folds=1,
     hp_epochs=10,
     train_epochs=50,
+    hiddens=None,
 ):
     """Train one threshold and write results/curves using the classify suffix.
 
@@ -2562,7 +2717,7 @@ def train_and_save_results(
             _stack_emb(embeddings), labels, baby_ids, alphas, gammas, lrs, l2s,
             n_folds, n_train_folds, n_val_folds, hp_epochs, train_epochs,
             batch_size, device, use_focal_loss, positive_copies,
-            output_dir=output_dir, threshold_days=threshold_days,
+            output_dir=output_dir, threshold_days=threshold_days, hiddens=hiddens,
         )
         filename = str(RESULTS_DIR / f'results_{threshold_days}d_{loss_suffix}{bin_suffix}.pkl')
         with open(filename, 'wb') as f:
@@ -2623,19 +2778,6 @@ def train_and_save_results(
 MULTI_THRESHOLD_SUFFIX = '_multi'
 
 
-def _expand_by_threshold(emb, Y, idx, codes):
-    """Repeat windows idx once per threshold: input = [embedding | one-hot code].
-
-    Rows come in threshold blocks (all idx windows with code 0, then code 1, ...),
-    in the same window order inside every block. Returns the inputs, each row's
-    label at its threshold, and each row's threshold index.
-    """
-    X = np.concatenate([np.hstack([emb[idx], np.tile(code, (len(idx), 1))]) for code in codes])
-    y = np.concatenate([Y[idx, j] for j in range(len(codes))])
-    thr = np.repeat(np.arange(len(codes)), len(idx))
-    return X, y, thr
-
-
 def train_and_save_results_multi_threshold(
     embeddings,
     labels_by_threshold,
@@ -2654,6 +2796,7 @@ def train_and_save_results_multi_threshold(
     n_val_folds=1,
     hp_epochs=10,
     train_epochs=50,
+    hiddens=None,
 ):
     """Train ONE model for all thresholds and write one results pickle per threshold.
 
@@ -2662,11 +2805,8 @@ def train_and_save_results_multi_threshold(
     thresholds = sorted(labels_by_threshold)
     tprint(f"\n{'=' * 80}\nThresholds: {thresholds} days, one shared model ({loss_name})\n{'=' * 80}")
 
-    # positive_copies of each positive training row, and every negative row once.
-    tprint(
-        f"Labelled epochs: {positive_copies:g} copies of each positive training row, "
-        "every negative row once"
-    )
+    # Each window once. Full batches take min(2p, 1) label-1 seats, p from that split's bits.
+    tprint('Labelled epochs: each window once, batch seats at twice the training-split bit ratio')
 
     loss_suffix = 'focal' if use_focal_loss else 'ce'
     suffix = output_suffix + MULTI_THRESHOLD_SUFFIX
@@ -2680,6 +2820,7 @@ def train_and_save_results_multi_threshold(
         _stack_emb(embeddings), labels_by_threshold, baby_ids, alphas, gammas, lrs, l2s,
         n_folds, n_train_folds, n_val_folds, hp_epochs, train_epochs,
         batch_size, device, use_focal_loss, positive_copies, output_dir=output_dir,
+        hiddens=hiddens,
     )
     for threshold_days, metrics in result['test_metrics'].items():
         filename = str(RESULTS_DIR / f'results_{threshold_days}d_{loss_suffix}{suffix}.pkl')
