@@ -1,0 +1,55 @@
+# Labelled Chronos patch embeddings. Uncomment ONE shell line and the
+# matching transfer_output_files line below. Each job unzips vitals_old.tar
+# and reads the .mat files itself. The two jobs do not share those reads.
+#
+# Both pairs return into the same folder, next to each other:
+#   /home/agoyal33/timeseries_with_chronos/patch_embeddings/seasonal.npy
+#   /home/agoyal33/timeseries_with_chronos/patch_embeddings/seasonal_index.pkl
+#   /home/agoyal33/timeseries_with_chronos/patch_embeddings/fine_grained.npy
+#   /home/agoyal33/timeseries_with_chronos/patch_embeddings/fine_grained_index.pkl
+# Condor keeps only the last path component, so initialdir is that folder.
+# Transfer the two files this job creates. Transferring the whole directory
+# would replace it and delete the other mode's files.
+
+stream_output = True
+stream_error  = True
+
+# seasonal
+#shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/labelled/export_patch_embeddings.py --mode seasonal --batch-size 800 && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+# fine_grained
+shell = bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/experiment_files/labelled/export_patch_embeddings.py --mode fine_grained --batch-size 800 && bash timeseries_with_chronos/chtc_scripts/clean_data.sh
+
+container_image = osdf:///chtc/staging/a/agoyal33/chronos4.sif
+
+# PyTorch 2.5.0+cu121 in chronos4.sif has no kernel past compute capability 9.0.
+gpus_minimum_capability = 8.0
+gpus_maximum_capability = 9.0
+
+should_transfer_files = YES
+when_to_transfer_output = ON_EXIT_OR_EVICT
+My.SpoolOnEvict = false
+
+
+transfer_input_files = /home/agoyal33/timeseries_with_chronos, osdf:///chtc/staging/a/agoyal33/vitals_old.tar
+
+# seasonal
+#transfer_output_files = timeseries_with_chronos/data/labelled/patch_embeddings/seasonal.npy, timeseries_with_chronos/data/labelled/patch_embeddings/seasonal_index.pkl
+
+# fine_grained. Comment the seasonal transfer_output_files line above and
+# uncomment this one when the fine_grained shell is active.
+transfer_output_files = timeseries_with_chronos/data/labelled/patch_embeddings/fine_grained.npy, timeseries_with_chronos/data/labelled/patch_embeddings/fine_grained_index.pkl
+
+output = /home/agoyal33/condor_logs/gpu_$(Cluster)_$(Process).out
+error  = /home/agoyal33/condor_logs/gpu_$(Cluster)_$(Process).err
+log    = /home/agoyal33/condor_logs/gpu_$(Cluster)_$(Process).log
+
+request_gpus = 1
+request_cpus = 4
+request_memory = 10GB
+# vitals_old.tar is 26GB. Fine-grained also writes about 31GB in the sandbox.
+request_disk = 80GB
+
++WantGPULab = true
+
+queue 1

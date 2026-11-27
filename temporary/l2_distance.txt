@@ -1,0 +1,81 @@
+Repo: /home/agoyal33/timeseries_with_chronos
+
+========================================================================================
+seasonal  (embeddings_global.pkl)
+========================================================================================
+
+L2 length of each stored vector (before the classifier scales it to 1)
+  labelled          n= 19015  mean=13.819  min=5.525  p25=12.292  median=13.576  p75=14.965  max=46.578
+  site_1            n= 15692  mean=13.778  min=5.519  p25=12.684  median=13.664  p75=14.745  max=44.759
+  site_2            n=  7174  mean=13.161  min=5.519  p25=12.140  median=13.413  p75=14.638  max=45.594
+  site_3            n= 12514  mean=13.481  min=5.839  p25=12.377  median=13.415  p75=14.504  max=45.882
+  site_4            n= 11489  mean=13.651  min=5.519  p25=12.583  median=13.668  p75=14.760  max=48.478
+
+L2 distance between mean vectors, and between a sample of pairs
+  pair sample: 2000 labelled vectors, seed 0
+  labelled vs labelled          pairs= 3998000  mean=13.335  p10=8.871  median=12.582  p90=17.974
+  labelled vs labelled (unit)   pairs= 3998000  mean=0.927  p10=0.660  median=0.897  p90=1.264
+
+  site_1
+    mean-vector L2 (raw)  = 1.183
+    mean-vector L2 (unit) = 0.097
+  labelled vs site              pairs= 4000000  mean=12.736  p10=8.637  median=12.114  p90=17.054
+  labelled vs site (unit)       pairs= 4000000  mean=0.893  p10=0.639  median=0.863  p90=1.186
+
+  site_2
+    mean-vector L2 (raw)  = 1.679
+    mean-vector L2 (unit) = 0.126
+  labelled vs site              pairs= 4000000  mean=13.094  p10=8.795  median=12.519  p90=17.438
+  labelled vs site (unit)       pairs= 4000000  mean=0.942  p10=0.653  median=0.896  p90=1.401
+
+  site_3
+    mean-vector L2 (raw)  = 1.018
+    mean-vector L2 (unit) = 0.081
+  labelled vs site              pairs= 4000000  mean=12.653  p10=8.506  median=11.994  p90=16.995
+  labelled vs site (unit)       pairs= 4000000  mean=0.899  p10=0.636  median=0.862  p90=1.233
+
+  site_4
+    mean-vector L2 (raw)  = 1.686
+    mean-vector L2 (unit) = 0.129
+  labelled vs site              pairs= 4000000  mean=12.857  p10=8.743  median=12.270  p90=17.135
+  labelled vs site (unit)       pairs= 4000000  mean=0.913  p10=0.646  median=0.879  p90=1.238
+
+========================================================================================
+fine_grained  (embeddings_global_fine_grained.pkl)
+========================================================================================
+
+L2 length of each stored vector (before the classifier scales it to 1)
+  labelled          n= 91079  mean=12.478  min=5.519  p25=10.577  median=12.134  p75=13.926  max=47.985
+  site_1            n= 61535  mean=12.878  min=5.520  p25=11.057  median=12.577  p75=14.273  max=45.504
+  site_2            n= 26234  mean=12.825  min=5.520  p25=11.010  median=12.537  p75=14.271  max=43.391
+  site_3            n= 48273  mean=12.494  min=5.684  p25=10.553  median=12.100  p75=13.906  max=46.969
+  site_4            n= 44630  mean=12.843  min=5.522  p25=10.990  median=12.540  p75=14.307  max=44.367
+
+L2 distance between mean vectors, and between a sample of pairs
+  pair sample: 2000 labelled vectors, seed 0
+  labelled vs labelled          pairs= 3998000  mean=13.362  p10=8.896  median=12.789  p90=18.356
+  labelled vs labelled (unit)   pairs= 3998000  mean=1.032  p10=0.747  median=1.025  p90=1.335
+
+  site_1
+    mean-vector L2 (raw)  = 1.095
+    mean-vector L2 (unit) = 0.080
+  labelled vs site              pairs= 4000000  mean=13.211  p10=8.882  median=12.675  p90=18.087
+  labelled vs site (unit)       pairs= 4000000  mean=1.007  p10=0.733  median=0.998  p90=1.300
+
+  site_2
+    mean-vector L2 (raw)  = 1.927
+    mean-vector L2 (unit) = 0.151
+  labelled vs site              pairs= 4000000  mean=13.243  p10=8.930  median=12.744  p90=18.037
+  labelled vs site (unit)       pairs= 4000000  mean=1.015  p10=0.738  median=1.006  p90=1.311
+
+  site_3
+    mean-vector L2 (raw)  = 0.815
+    mean-vector L2 (unit) = 0.069
+  labelled vs site              pairs= 4000000  mean=13.068  p10=8.719  median=12.512  p90=17.898
+  labelled vs site (unit)       pairs= 4000000  mean=1.006  p10=0.734  median=0.998  p90=1.297
+
+  site_4
+    mean-vector L2 (raw)  = 1.727
+    mean-vector L2 (unit) = 0.138
+  labelled vs site              pairs= 4000000  mean=13.340  p10=8.982  median=12.811  p90=18.201
+  labelled vs site (unit)       pairs= 4000000  mean=1.018  p10=0.741  median=1.010  p90=1.315

@@ -1,0 +1,36 @@
+# Same GPU job as classify.sub. The head is one score minus three shared cuts.
+# The job runs temporary/classify_shared_cuts.py. That copy imports the trainer from experiment_files/.
+# initialdir is temporary/. HTCondor returns the last path component, results, into that folder.
+# Uncomment one shell line. L2 has the most values, so each line is one L2.
+# That line sweeps alpha and gamma, then refits for that L2.
+# Pickles are results_*_focal_concat_cuts_multi.pkl, so they do not replace _ord.
+
+stream_output = True
+stream_error  = True
+
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/temporary/classify_shared_cuts.py classify --head concat --multi-threshold --alpha 0.85 0.90 --gamma 3 5 --lr 0.0006 --l2 0.0001 --hidden 2048,2048,2048,2048,2048 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+#shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/temporary/classify_shared_cuts.py classify --head concat --multi-threshold --alpha 0.85 0.90 --gamma 3 5 --lr 0.0006 --l2 0.00003 --hidden 2048,2048,2048,2048,2048 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+shell =  bash timeseries_with_chronos/chtc_scripts/unzip_data.sh && mkdir -p timeseries_with_chronos/results && /opt/conda/envs/chronos/bin/python -u timeseries_with_chronos/temporary/classify_shared_cuts.py classify --head concat --multi-threshold --alpha 0.85 0.90 --gamma 3 5 --lr 0.0006 --l2 0.00006 --hidden 2048,2048,2048,2048,2048 --folds 5 --train-folds 3 --val-folds 1 --hp-epochs 10 --train-epochs 50
+
+container_image =  osdf:///chtc/staging/a/agoyal33/chronos5.sif
+
+gpus_maximum_capability = 9.0
+should_transfer_files = YES
+transfer_input_files = /home/agoyal33/timeseries_with_chronos, /home/agoyal33/timeseries_with_chronos/.env, osdf:///chtc/staging/a/agoyal33/death_gap_results_updated.parquet
+
+# Returned folder is the last name only, so results lands in temporary/results.
+initialdir = /home/agoyal33/timeseries_with_chronos/temporary
+transfer_output_files = timeseries_with_chronos/results
+
+output = /home/agoyal33/condor_logs/gpu_$(Cluster)_$(Process).out
+error  = /home/agoyal33/condor_logs/gpu_$(Cluster)_$(Process).err
+log    = /home/agoyal33/condor_logs/gpu_$(Cluster)_$(Process).log
+
+request_gpus = 1
+request_cpus   = 8
+request_memory = 20GB
+request_disk   = 100GB
+
++WantGPULab = true
+
+queue 1

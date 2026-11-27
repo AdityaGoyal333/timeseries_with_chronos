@@ -1,0 +1,261 @@
+Child value = median of 300s-bin median gaps (<= 5s, bin has >= 25 rows)
+Reported numbers are those child values, in seconds.
+
+Reading site_1...
+  site_1: 200 files, 200 children kept
+  site_1: 400 files, 400 children kept
+Corrupted thrift data at  1 :  8 0
+  skip unreadable parquet (1402900.parquet): 'NoneType' object is not iterable
+  site_1: 600 files, 600 children kept
+  site_1: 800 files, 800 children kept
+  site_1: 1000 files, 1000 children kept
+
+site_1  files=1130  children=1130
+  mean=2.0000s  median=2.0000s  min=2.0000s  max=2.0000s
+  percentiles (seconds), 1 through 100:
+  p01=2.0000  p02=2.0000  p03=2.0000  p04=2.0000  p05=2.0000  p06=2.0000  p07=2.0000  p08=2.0000  p09=2.0000  p10=2.0000
+  p11=2.0000  p12=2.0000  p13=2.0000  p14=2.0000  p15=2.0000  p16=2.0000  p17=2.0000  p18=2.0000  p19=2.0000  p20=2.0000
+  p21=2.0000  p22=2.0000  p23=2.0000  p24=2.0000  p25=2.0000  p26=2.0000  p27=2.0000  p28=2.0000  p29=2.0000  p30=2.0000
+  p31=2.0000  p32=2.0000  p33=2.0000  p34=2.0000  p35=2.0000  p36=2.0000  p37=2.0000  p38=2.0000  p39=2.0000  p40=2.0000
+  p41=2.0000  p42=2.0000  p43=2.0000  p44=2.0000  p45=2.0000  p46=2.0000  p47=2.0000  p48=2.0000  p49=2.0000  p50=2.0000
+  p51=2.0000  p52=2.0000  p53=2.0000  p54=2.0000  p55=2.0000  p56=2.0000  p57=2.0000  p58=2.0000  p59=2.0000  p60=2.0000
+  p61=2.0000  p62=2.0000  p63=2.0000  p64=2.0000  p65=2.0000  p66=2.0000  p67=2.0000  p68=2.0000  p69=2.0000  p70=2.0000
+  p71=2.0000  p72=2.0000  p73=2.0000  p74=2.0000  p75=2.0000  p76=2.0000  p77=2.0000  p78=2.0000  p79=2.0000  p80=2.0000
+  p81=2.0000  p82=2.0000  p83=2.0000  p84=2.0000  p85=2.0000  p86=2.0000  p87=2.0000  p88=2.0000  p89=2.0000  p90=2.0000
+  p91=2.0000  p92=2.0000  p93=2.0000  p94=2.0000  p95=2.0000  p96=2.0000  p97=2.0000  p98=2.0000  p99=2.0000  p100=2.0000
+
+Reading site_2...
+Corrupted thrift data at  1 :  8 0
+  skip unreadable parquet (5527900.parquet): 'NoneType' object is not iterable
+  site_2: 200 files, 200 children kept
+  site_2: 400 files, 399 children kept
+  site_2: 600 files, 598 children kept
+Corrupted thrift data at  120 :  9 14
+Corrupted thrift data at  121 :  9 13
+Corrupted thrift data at  122 :  9 10
+  skip unreadable parquet (5417800.parquet): 'NoneType' object is not iterable
+Corrupted thrift data at  1 :  8 0
+  skip unreadable parquet (5424400.parquet): 'NoneType' object is not iterable
+  site_2: 800 files, 798 children kept
+
+site_2  files=980  children=978
+  mean=1.0000s  median=1.0000s  min=1.0000s  max=1.0000s
+  percentiles (seconds), 1 through 100:
+  p01=1.0000  p02=1.0000  p03=1.0000  p04=1.0000  p05=1.0000  p06=1.0000  p07=1.0000  p08=1.0000  p09=1.0000  p10=1.0000
+  p11=1.0000  p12=1.0000  p13=1.0000  p14=1.0000  p15=1.0000  p16=1.0000  p17=1.0000  p18=1.0000  p19=1.0000  p20=1.0000
+  p21=1.0000  p22=1.0000  p23=1.0000  p24=1.0000  p25=1.0000  p26=1.0000  p27=1.0000  p28=1.0000  p29=1.0000  p30=1.0000
+  p31=1.0000  p32=1.0000  p33=1.0000  p34=1.0000  p35=1.0000  p36=1.0000  p37=1.0000  p38=1.0000  p39=1.0000  p40=1.0000
+  p41=1.0000  p42=1.0000  p43=1.0000  p44=1.0000  p45=1.0000  p46=1.0000  p47=1.0000  p48=1.0000  p49=1.0000  p50=1.0000
+  p51=1.0000  p52=1.0000  p53=1.0000  p54=1.0000  p55=1.0000  p56=1.0000  p57=1.0000  p58=1.0000  p59=1.0000  p60=1.0000
+  p61=1.0000  p62=1.0000  p63=1.0000  p64=1.0000  p65=1.0000  p66=1.0000  p67=1.0000  p68=1.0000  p69=1.0000  p70=1.0000
+  p71=1.0000  p72=1.0000  p73=1.0000  p74=1.0000  p75=1.0000  p76=1.0000  p77=1.0000  p78=1.0000  p79=1.0000  p80=1.0000
+  p81=1.0000  p82=1.0000  p83=1.0000  p84=1.0000  p85=1.0000  p86=1.0000  p87=1.0000  p88=1.0000  p89=1.0000  p90=1.0000
+  p91=1.0000  p92=1.0000  p93=1.0000  p94=1.0000  p95=1.0000  p96=1.0000  p97=1.0000  p98=1.0000  p99=1.0000  p100=1.0000
+
+Reading site_3...
+Corrupted thrift data at  97 :  11 14
+Corrupted thrift data at  206 :  26 13
+Corrupted thrift data at  207 :  33 0
+Corrupted thrift data at  208 :  39 15
+Corrupted thrift data at  225 :  15 0
+Corrupted thrift data at  233 :  44 0
+Corrupted thrift data at  238 :  7 10
+Corrupted thrift data at  246 :  36 0
+Corrupted thrift data at  253 :  57 0
+Corrupted thrift data at  254 :  63 13
+Corrupted thrift data at  260 :  13 14
+Corrupted thrift data at  262 :  25 14
+Corrupted thrift data at  265 :  33 0
+Corrupted thrift data at  277 :  48 0
+Corrupted thrift data at  280 :  61 0
+Corrupted thrift data at  286 :  80 10
+Corrupted thrift data at  287 :  87 0
+Corrupted thrift data at  289 :  100 15
+Corrupted thrift data at  296 :  15 0
+Corrupted thrift data at  297 :  20 0
+Corrupted thrift data at  303 :  15 0
+Corrupted thrift data at  319 :  21 14
+Corrupted thrift data at  321 :  2 15
+Corrupted thrift data at  322 :  9 0
+Corrupted thrift data at  323 :  12 14
+Corrupted thrift data at  324 :  12 10
+Corrupted thrift data at  326 :  2 15
+Corrupted thrift data at  328 :  14 15
+Corrupted thrift data at  331 :  23 14
+Corrupted thrift data at  333 :  2 15
+  skip unreadable parquet (3627100.parquet): 'NoneType' object is not iterable
+Corrupted thrift data at  97 :  11 14
+Corrupted thrift data at  206 :  26 13
+Corrupted thrift data at  207 :  33 0
+Corrupted thrift data at  208 :  39 15
+Corrupted thrift data at  225 :  15 0
+Corrupted thrift data at  233 :  44 0
+Corrupted thrift data at  238 :  7 10
+Corrupted thrift data at  246 :  36 0
+Corrupted thrift data at  253 :  57 0
+Corrupted thrift data at  254 :  63 13
+Corrupted thrift data at  260 :  13 14
+Corrupted thrift data at  262 :  25 14
+Corrupted thrift data at  265 :  33 0
+Corrupted thrift data at  277 :  48 0
+Corrupted thrift data at  280 :  61 0
+Corrupted thrift data at  286 :  80 10
+Corrupted thrift data at  287 :  87 0
+Corrupted thrift data at  289 :  100 15
+Corrupted thrift data at  296 :  15 0
+Corrupted thrift data at  297 :  20 0
+Corrupted thrift data at  303 :  15 0
+Corrupted thrift data at  319 :  21 14
+Corrupted thrift data at  321 :  2 15
+Corrupted thrift data at  322 :  9 0
+Corrupted thrift data at  323 :  12 14
+Corrupted thrift data at  324 :  12 10
+Corrupted thrift data at  326 :  2 15
+Corrupted thrift data at  328 :  14 15
+Corrupted thrift data at  331 :  23 14
+Corrupted thrift data at  333 :  2 15
+  skip unreadable parquet (3625700.parquet): 'NoneType' object is not iterable
+  site_3: 200 files, 198 children kept
+Corrupted thrift data at  97 :  11 14
+Corrupted thrift data at  206 :  26 13
+Corrupted thrift data at  207 :  33 0
+Corrupted thrift data at  208 :  39 15
+Corrupted thrift data at  225 :  15 0
+Corrupted thrift data at  233 :  44 0
+Corrupted thrift data at  238 :  7 10
+Corrupted thrift data at  246 :  36 0
+Corrupted thrift data at  253 :  57 0
+Corrupted thrift data at  254 :  63 13
+Corrupted thrift data at  260 :  13 14
+Corrupted thrift data at  262 :  25 14
+Corrupted thrift data at  265 :  33 0
+Corrupted thrift data at  277 :  48 0
+Corrupted thrift data at  280 :  61 0
+Corrupted thrift data at  286 :  80 10
+Corrupted thrift data at  287 :  87 0
+Corrupted thrift data at  289 :  100 15
+Corrupted thrift data at  296 :  15 0
+Corrupted thrift data at  297 :  20 0
+Corrupted thrift data at  303 :  15 0
+Corrupted thrift data at  319 :  21 14
+Corrupted thrift data at  321 :  2 15
+Corrupted thrift data at  322 :  9 0
+Corrupted thrift data at  323 :  12 14
+Corrupted thrift data at  324 :  12 10
+Corrupted thrift data at  326 :  2 15
+Corrupted thrift data at  328 :  14 15
+Corrupted thrift data at  331 :  23 14
+Corrupted thrift data at  333 :  2 15
+  skip unreadable parquet (3625400.parquet): 'NoneType' object is not iterable
+Corrupted thrift data at  1 :  8 0
+  skip unreadable parquet (3842400.parquet): 'NoneType' object is not iterable
+Corrupted thrift data at  1 :  8 0
+  skip unreadable parquet (3030000.parquet): 'NoneType' object is not iterable
+Corrupted thrift data at  97 :  11 14
+Corrupted thrift data at  206 :  26 13
+Corrupted thrift data at  207 :  33 0
+Corrupted thrift data at  208 :  39 15
+Corrupted thrift data at  225 :  15 0
+Corrupted thrift data at  233 :  44 0
+Corrupted thrift data at  238 :  7 10
+Corrupted thrift data at  246 :  36 0
+Corrupted thrift data at  253 :  57 0
+Corrupted thrift data at  254 :  63 13
+Corrupted thrift data at  260 :  13 14
+Corrupted thrift data at  262 :  25 14
+Corrupted thrift data at  265 :  33 0
+Corrupted thrift data at  277 :  48 0
+Corrupted thrift data at  280 :  61 0
+Corrupted thrift data at  286 :  80 10
+Corrupted thrift data at  287 :  87 0
+Corrupted thrift data at  289 :  100 15
+Corrupted thrift data at  296 :  15 0
+Corrupted thrift data at  297 :  20 0
+Corrupted thrift data at  303 :  15 0
+Corrupted thrift data at  319 :  21 14
+Corrupted thrift data at  321 :  2 15
+Corrupted thrift data at  322 :  9 0
+Corrupted thrift data at  323 :  12 14
+Corrupted thrift data at  324 :  12 10
+Corrupted thrift data at  326 :  2 15
+Corrupted thrift data at  328 :  14 15
+Corrupted thrift data at  331 :  23 14
+Corrupted thrift data at  333 :  2 15
+  skip unreadable parquet (3620000.parquet): 'NoneType' object is not iterable
+  site_3: 400 files, 398 children kept
+Corrupted thrift data at  97 :  11 14
+Corrupted thrift data at  206 :  26 13
+Corrupted thrift data at  207 :  33 0
+Corrupted thrift data at  208 :  39 15
+Corrupted thrift data at  225 :  15 0
+Corrupted thrift data at  233 :  44 0
+Corrupted thrift data at  238 :  7 10
+Corrupted thrift data at  246 :  36 0
+Corrupted thrift data at  253 :  57 0
+Corrupted thrift data at  254 :  63 13
+Corrupted thrift data at  260 :  13 14
+Corrupted thrift data at  262 :  25 14
+Corrupted thrift data at  265 :  33 0
+Corrupted thrift data at  277 :  48 0
+Corrupted thrift data at  280 :  61 0
+Corrupted thrift data at  286 :  80 10
+Corrupted thrift data at  287 :  87 0
+Corrupted thrift data at  289 :  100 15
+Corrupted thrift data at  296 :  15 0
+Corrupted thrift data at  297 :  20 0
+Corrupted thrift data at  303 :  15 0
+Corrupted thrift data at  319 :  21 14
+Corrupted thrift data at  321 :  2 15
+Corrupted thrift data at  322 :  9 0
+Corrupted thrift data at  323 :  12 14
+Corrupted thrift data at  324 :  12 10
+Corrupted thrift data at  326 :  2 15
+Corrupted thrift data at  328 :  14 15
+Corrupted thrift data at  331 :  23 14
+Corrupted thrift data at  333 :  2 15
+  skip unreadable parquet (3621500.parquet): 'NoneType' object is not iterable
+  site_3: 600 files, 598 children kept
+Corrupted thrift data at  1 :  8 0
+Corrupted thrift data at  5 :  17 15
+  skip unreadable parquet (3179800.parquet): 'NoneType' object is not iterable
+  site_3: 800 files, 797 children kept
+Corrupted thrift data at  1 :  8 0
+  skip unreadable parquet (3350800.parquet): 'NoneType' object is not iterable
+  site_3: 1000 files, 996 children kept
+
+site_3  files=1064  children=1060
+  mean=2.0000s  median=2.0000s  min=2.0000s  max=2.0000s
+  percentiles (seconds), 1 through 100:
+  p01=2.0000  p02=2.0000  p03=2.0000  p04=2.0000  p05=2.0000  p06=2.0000  p07=2.0000  p08=2.0000  p09=2.0000  p10=2.0000
+  p11=2.0000  p12=2.0000  p13=2.0000  p14=2.0000  p15=2.0000  p16=2.0000  p17=2.0000  p18=2.0000  p19=2.0000  p20=2.0000
+  p21=2.0000  p22=2.0000  p23=2.0000  p24=2.0000  p25=2.0000  p26=2.0000  p27=2.0000  p28=2.0000  p29=2.0000  p30=2.0000
+  p31=2.0000  p32=2.0000  p33=2.0000  p34=2.0000  p35=2.0000  p36=2.0000  p37=2.0000  p38=2.0000  p39=2.0000  p40=2.0000
+  p41=2.0000  p42=2.0000  p43=2.0000  p44=2.0000  p45=2.0000  p46=2.0000  p47=2.0000  p48=2.0000  p49=2.0000  p50=2.0000
+  p51=2.0000  p52=2.0000  p53=2.0000  p54=2.0000  p55=2.0000  p56=2.0000  p57=2.0000  p58=2.0000  p59=2.0000  p60=2.0000
+  p61=2.0000  p62=2.0000  p63=2.0000  p64=2.0000  p65=2.0000  p66=2.0000  p67=2.0000  p68=2.0000  p69=2.0000  p70=2.0000
+  p71=2.0000  p72=2.0000  p73=2.0000  p74=2.0000  p75=2.0000  p76=2.0000  p77=2.0000  p78=2.0000  p79=2.0000  p80=2.0000
+  p81=2.0000  p82=2.0000  p83=2.0000  p84=2.0000  p85=2.0000  p86=2.0000  p87=2.0000  p88=2.0000  p89=2.0000  p90=2.0000
+  p91=2.0000  p92=2.0000  p93=2.0000  p94=2.0000  p95=2.0000  p96=2.0000  p97=2.0000  p98=2.0000  p99=2.0000  p100=2.0000
+
+Reading site_4...
+Corrupted thrift data at  1 :  8 0
+  skip unreadable parquet (7488300.parquet): 'NoneType' object is not iterable
+  site_4: 200 files, 200 children kept
+  site_4: 400 files, 400 children kept
+  site_4: 600 files, 600 children kept
+Corrupted thrift data at  1 :  8 0
+  skip unreadable parquet (7649100.parquet): 'NoneType' object is not iterable
+
+site_4  files=646  children=646
+  mean=1.0000s  median=1.0000s  min=1.0000s  max=1.0000s
+  percentiles (seconds), 1 through 100:
+  p01=1.0000  p02=1.0000  p03=1.0000  p04=1.0000  p05=1.0000  p06=1.0000  p07=1.0000  p08=1.0000  p09=1.0000  p10=1.0000
+  p11=1.0000  p12=1.0000  p13=1.0000  p14=1.0000  p15=1.0000  p16=1.0000  p17=1.0000  p18=1.0000  p19=1.0000  p20=1.0000
+  p21=1.0000  p22=1.0000  p23=1.0000  p24=1.0000  p25=1.0000  p26=1.0000  p27=1.0000  p28=1.0000  p29=1.0000  p30=1.0000
+  p31=1.0000  p32=1.0000  p33=1.0000  p34=1.0000  p35=1.0000  p36=1.0000  p37=1.0000  p38=1.0000  p39=1.0000  p40=1.0000
+  p41=1.0000  p42=1.0000  p43=1.0000  p44=1.0000  p45=1.0000  p46=1.0000  p47=1.0000  p48=1.0000  p49=1.0000  p50=1.0000
+  p51=1.0000  p52=1.0000  p53=1.0000  p54=1.0000  p55=1.0000  p56=1.0000  p57=1.0000  p58=1.0000  p59=1.0000  p60=1.0000
+  p61=1.0000  p62=1.0000  p63=1.0000  p64=1.0000  p65=1.0000  p66=1.0000  p67=1.0000  p68=1.0000  p69=1.0000  p70=1.0000
+  p71=1.0000  p72=1.0000  p73=1.0000  p74=1.0000  p75=1.0000  p76=1.0000  p77=1.0000  p78=1.0000  p79=1.0000  p80=1.0000
+  p81=1.0000  p82=1.0000  p83=1.0000  p84=1.0000  p85=1.0000  p86=1.0000  p87=1.0000  p88=1.0000  p89=1.0000  p90=1.0000
+  p91=1.0000  p92=1.0000  p93=1.0000  p94=1.0000  p95=1.0000  p96=1.0000  p97=1.0000  p98=1.0000  p99=1.0000  p100=1.0000
