@@ -2,7 +2,9 @@
 """Ordinal cross-attention model on Chronos patch rows (labelled only).
 
 One row is one fine-grained slice plus the seasonal row of the same 80-hour
-window. The two sequences stay separate. Run from experiment_files/:
+window. The two sequences stay separate. The head emits three ordered logits
+per window, s3 < s5 < s7. The loss is the mean focal term over those three bits.
+Run from experiment_files/:
 
   python transformer_classifier.py --alpha 0.90 0.95 --gamma 5 --lr 0.0006 --l2 0.0001
 
@@ -92,15 +94,19 @@ def _ffn():
 
 
 class PatchOrdinalTransformer(nn.Module):
-    """Fine-grained queries attend to seasonal patches, then one ordinal score."""
+    """Fine-grained queries attend to seasonal patches, then three ordered logits.
+
+    The last linear emits (z3, z5, z7). Forward turns those into
+    s3 = z3, s5 = s3 + softplus(z5), s7 = s5 + softplus(z7), so s3 < s5 < s7
+    for every window. Each window has its own gaps, so two windows can swap
+    rank from one horizon to another.
+    """
 
     def __init__(self, positive_ratio=None):
-        """Build the shared score. positive_ratio is the prior for the shared bias.
+        """positive_ratio is this fold's fraction of positive bits across 3, 5, and 7 days.
 
-        One model serves all three horizons, so the last linear bias is a single
-        logit(p). The training loop passes p, the fraction of positive
-        (window, threshold) pairs in that training fold. a7, a5, and a3 stay at
-        zero; those cuts are what later separate 3, 5, and 7 days.
+        Only z3 starts at ln(p / (1 - p)). z5 and z7 start at 0, so the gaps
+        start at ln 2 and 2 ln 2.
         """
         super().__init__()
         # One table for both sequences. Slot i gets the same vector on each side.
@@ -126,26 +132,17 @@ class PatchOrdinalTransformer(nn.Module):
             nn.ReLU(),
             nn.Linear(MLP_HIDDEN, MLP_HIDDEN // 2),
             nn.ReLU(),
-            nn.Linear(MLP_HIDDEN // 2, 1),
+            nn.Linear(MLP_HIDDEN // 2, 3),
         )
-        # Shared bias. Shifts eta for every horizon; it cannot set three rates.
+        # Only z3 carries the prevalence prior. z5 and z7 stay 0, so the
+        # initial gaps are softplus(0) = ln 2 and 2 ln 2.
         if positive_ratio is not None:
             with torch.no_grad():
-                self.mlp[-1].bias.fill_(_output_bias_from_prevalence(positive_ratio))
-        # Free scalars. softplus below forces c3 > c5 > c7.
-        self.a7 = nn.Parameter(torch.zeros(()))
-        self.a5 = nn.Parameter(torch.zeros(()))
-        self.a3 = nn.Parameter(torch.zeros(()))
-
-    def cutpoints(self):
-        """Ordered cutpoints. A larger score means death is sooner."""
-        c7 = self.a7
-        c5 = c7 + nn.functional.softplus(self.a5)
-        c3 = c5 + nn.functional.softplus(self.a3)
-        return c3, c5, c7
+                self.mlp[-1].bias.zero_()
+                self.mlp[-1].bias[0] = _output_bias_from_prevalence(positive_ratio)
 
     def forward(self, fine, seasonal):
-        """fine and seasonal are (batch, 60, 1536). Returns the score eta, (batch,)."""
+        """fine and seasonal are (batch, 60, 1536). Returns (batch, 3) logits s3, s5, s7."""
         # Added before LayerNorm so the residual stream, not only the attention
         # input, carries the slot index. The same table marks both sequences.
         fine = fine + self.position
@@ -160,19 +157,24 @@ class PatchOrdinalTransformer(nn.Module):
         hidden = hidden + self.self_attn(normed, normed, normed, need_weights=False)[0]
         hidden = hidden + self.ff2(self.ln_ff2(hidden))
         pooled = hidden.mean(dim=1)
-        return self.mlp(pooled).squeeze(-1)
+        # softplus keeps each gap positive, so s3 < s5 < s7 inside this window.
+        raw = self.mlp(pooled)
+        s3 = raw[:, 0]
+        s5 = s3 + nn.functional.softplus(raw[:, 1])
+        s7 = s5 + nn.functional.softplus(raw[:, 2])
+        return torch.stack((s3, s5, s7), dim=1)
 
 
-def link_probabilities(eta, c3, c5, c7):
+def link_probabilities(logits):
     """Threshold probabilities (batch, 3) and class probabilities (batch, 4).
 
-    Columns of the threshold tensor are 3, 5, and 7 days. Class columns are
-    Y = 0, 1, 2, 3. Each class probability is the gap between adjacent cuts,
-    so the four gaps sum to 1 and the cuts keep P(y3=1) <= P(y5=1) <= P(y7=1).
+    logits columns are s3, s5, s7. Class columns are Y = 0, 1, 2, 3.
+    Each class probability is the gap between adjacent scores, so the four
+    gaps sum to 1. s3 < s5 < s7 keeps P(death within 3d) <= P(5d) <= P(7d).
     """
-    died_3 = torch.sigmoid(eta - c3)
-    died_5 = torch.sigmoid(eta - c5)
-    died_7 = torch.sigmoid(eta - c7)
+    died_3 = torch.sigmoid(logits[:, 0])
+    died_5 = torch.sigmoid(logits[:, 1])
+    died_7 = torch.sigmoid(logits[:, 2])
     thresholds = torch.stack((died_3, died_5, died_7), dim=1)
     classes = torch.stack((
         1.0 - died_7,
@@ -183,14 +185,12 @@ def link_probabilities(eta, c3, c5, c7):
     return thresholds, classes
 
 
-def focal_bce(eta, cutpoints, bits, alpha, gamma):
+def focal_bce(logits, bits, alpha, gamma):
     """Mean focal loss over every (window, threshold) bit in the batch.
 
-    The logit for a threshold is eta minus that threshold's cutpoint. A batch
-    of 32 windows gives 96 terms. alpha and gamma come from the sweep.
+    logits are (batch, 3): s3, s5, s7. A batch of 32 windows gives 96 terms.
+    alpha and gamma come from the sweep.
     """
-    c3, c5, c7 = cutpoints
-    logits = torch.stack((eta - c3, eta - c5, eta - c7), dim=1)
     return sigmoid_focal_loss(
         logits, bits.float(), alpha=alpha, gamma=gamma, reduction='mean',
     )
@@ -454,9 +454,9 @@ def _move_batch(fine, seasonal, bits, device):
     )
 
 
-def _class_prediction(eta, cutpoints):
+def _class_prediction(logits):
     """Ordinal class from the cumulative gaps. Not part of the training loss."""
-    _thresholds, classes = link_probabilities(eta, *cutpoints)
+    _thresholds, classes = link_probabilities(logits)
     return classes.argmax(dim=1)
 
 
@@ -482,20 +482,19 @@ def _run_epoch(model, loader, device, optimizer=None, interval_losses=None, *, a
         for batch_idx, (fine, seasonal, bits) in enumerate(loader, start=1):
             fine, seasonal, bits = _move_batch(fine, seasonal, bits, device)
             with _cuda_autocast(device):
-                eta = model(fine, seasonal)
-                cuts = model.cutpoints()
-                # The chart needs each bit. The backward uses their mean, which is focal_bce.
+                # (batch, 3) ordered logits. The chart needs each bit.
+                # The backward uses their mean, which is focal_bce.
+                logits = model(fine, seasonal)
                 if chart is not None and training:
-                    logits = torch.stack((eta - cuts[0], eta - cuts[1], eta - cuts[2]), dim=1)
                     bit_loss = sigmoid_focal_loss(
                         logits, bits.float(), alpha=alpha, gamma=gamma, reduction='none',
                     )
                     loss = bit_loss.mean()
                 else:
                     bit_loss = None
-                    loss = focal_bce(eta, cuts, bits, alpha, gamma)
+                    loss = focal_bce(logits, bits, alpha, gamma)
             with torch.no_grad():
-                predicted = _class_prediction(eta.detach(), cuts)
+                predicted = _class_prediction(logits.detach())
                 if bit_loss is not None:
                     pred = (torch.sigmoid(logits.detach().float()) >= DECISION_THRESHOLD).long()
                     _tally_class(bit_loss, bits, pred, class_n, class_loss_sum, class_correct)
@@ -567,7 +566,7 @@ def _predict_thresholds(model, dataset, device):
         for fine, seasonal, _bits in loader:
             fine, seasonal, _bits = _move_batch(fine, seasonal, _bits, device)
             with _cuda_autocast(device):
-                _thresholds, _classes = link_probabilities(model(fine, seasonal), *model.cutpoints())
+                _thresholds, _classes = link_probabilities(model(fine, seasonal))
             # NumPy cannot store bfloat16.
             chunks.append(_thresholds.float().cpu())
     if not chunks:
@@ -608,13 +607,11 @@ def _bit_chart_rows(model, rows, device, alpha, gamma):
         for fine, seasonal, bits in loader:
             fine, seasonal, bits = _move_batch(fine, seasonal, bits, device)
             with _cuda_autocast(device):
-                eta = model(fine, seasonal)
-                c3, c5, c7 = model.cutpoints()
-                logits = torch.stack((eta - c3, eta - c5, eta - c7), dim=1)
+                logits = model(fine, seasonal)
                 bit_loss = sigmoid_focal_loss(
                     logits, bits.float(), alpha=alpha, gamma=gamma, reduction='none',
                 )
-                thresholds, _classes = link_probabilities(eta, c3, c5, c7)
+                thresholds, _classes = link_probabilities(logits)
             # NumPy cannot store bfloat16.
             losses.append(bit_loss.float().cpu())
             probs.append(thresholds.float().cpu())
@@ -821,7 +818,7 @@ def train(
     folds = group_folds(baby_ids, labels.sum(axis=1), n_folds)
     train_idx, val_idx, test_idx = role_indices(folds, n_train_folds, n_val_folds)
     tprint(f"\n{'=' * 80}")
-    tprint(f'Thresholds: {list(THRESHOLDS_DAYS)} days, one shared model')
+    tprint(f'Thresholds: {list(THRESHOLDS_DAYS)} days, one model, per-window ordered logits')
     tprint(f'Patches: {N_PATCHES} x {D_MODEL}')
     tprint(
         f'Holdout babies: folds={n_folds} train_folds={n_train_folds} '
